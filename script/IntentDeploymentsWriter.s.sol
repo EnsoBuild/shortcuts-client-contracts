@@ -83,13 +83,7 @@ contract IntentDeploymentsWriter is BridgeConfig {
             vm.serializeAddress(key, "counter", counter);
         }
 
-        GuardianConfig memory config = _guardianConfig();
-        vm.serializeString(key, "guardians", _guardians(config));
-        string memory tokens = "{}";
-        if (config.usdc != address(0)) {
-            tokens = vm.serializeAddress(string.concat(key, "-tokens"), "USDC", config.usdc);
-        }
-        return vm.serializeString(key, "tokens", tokens);
+        return vm.serializeString(key, "guardians", _guardians(_guardianConfig()));
     }
 
     /// The bridge guardian built from this chain's BridgeConfig, when it is deployed.
