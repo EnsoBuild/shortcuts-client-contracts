@@ -10,11 +10,13 @@ import {
     Input,
     Intent,
     Predicate,
+    Refund,
     Rule,
     Term
 } from "../../../../../src/interfaces/IIntent.sol";
 import { IntentEvaluator } from "../../../../../src/libraries/IntentEvaluator.sol";
 import { MockERC20 } from "../../../../mocks/MockERC20.sol";
+import { MockERC721 } from "../../../../mocks/MockERC721.sol";
 import { EphemeralIntentExecutor_Unit_Concrete_Test } from "./EphemeralIntentExecutor.t.sol";
 
 /// Rules that need two inputs at once, like a deposit into a liquidity pool: the rule runs only
@@ -229,5 +231,89 @@ contract EphemeralIntentExecutor_Pair_Test is EphemeralIntentExecutor_Unit_Concr
         assertEq(IntentEvaluator.check(_intent(c, s_user, s_keeper)), IntentEvaluator.MALFORMED, "exact");
         c.rules[0].consume = Codes.DRAIN;
         assertEq(IntentEvaluator.check(_intent(c, s_user, s_keeper)), IntentEvaluator.OK, "drain");
+    }
+
+    /// What a rule consumes is keyed on the asset's index: one token under two indices is refused,
+    /// including chain 0 written for the leaf's own chain.
+    function test_SameTokenUnderTwoIndices_IsMalformed() external view {
+        Constraints memory c = _pairConstraints();
+        Asset[] memory assets = new Asset[](4);
+        for (uint256 i; i < 3; ++i) {
+            assets[i] = c.assets[i];
+        }
+        assets[3] = Asset({ kind: Codes.ERC20, chainId: 0, token: address(s_tokenIn), id: 0 });
+        c.assets = assets;
+        assertEq(IntentEvaluator.check(_intent(c, s_user, s_keeper)), IntentEvaluator.MALFORMED, "chain 0 = here");
+        c.assets[3].kind = Codes.ERC721;
+        assertEq(IntentEvaluator.check(_intent(c, s_user, s_keeper)), IntentEvaluator.OK, "another kind");
+    }
+
+    /// A refund entry listed twice would pay its fee twice.
+    function test_RefundListedTwice_IsMalformed() external view {
+        Constraints memory c = _pairConstraints();
+        c.refunds = new Refund[](2);
+        c.refunds[0] = Refund({ asset: 0, fee: 1 });
+        c.refunds[1] = Refund({ asset: 0, fee: 1 });
+        assertEq(IntentEvaluator.check(_intent(c, s_user, s_keeper)), IntentEvaluator.MALFORMED, "twice");
+        c.refunds[1].asset = 1;
+        assertEq(IntentEvaluator.check(_intent(c, s_user, s_keeper)), IntentEvaluator.OK, "two assets");
+    }
+
+    /// Outcomes are measured once, after every route: under ALL matching another route beside a
+    /// keeper route could deliver what the keeper rule's floor measures.
+    function test_KeeperRouteBesideAnotherRoute_OnlyUnderFirstMatch() external view {
+        Constraints memory c = _pairConstraints();
+        c.rules[0] = _rule(_input(0, AMOUNT_A), _one(0), NONE, NONE, Codes.DRAIN);
+        c.rules = _append(c.rules, _rule(_input(1, AMOUNT_B), new uint16[](0), NONE, NONE, Codes.DRAIN));
+        c.rules[1].routing = Codes.ROUTE_COMMITTED;
+        c.rules[1].route = hex"c0ffee";
+        assertEq(IntentEvaluator.check(_intent(c, s_user, s_keeper)), IntentEvaluator.MALFORMED, "all");
+        c.rules[1].routing = Codes.ROUTE_NONE;
+        c.rules[1].route = "";
+        assertEq(IntentEvaluator.check(_intent(c, s_user, s_keeper)), IntentEvaluator.OK, "beside no route");
+        c.rules[1].routing = Codes.ROUTE_COMMITTED;
+        c.rules[1].route = hex"c0ffee";
+        c.matching = Codes.MATCH_FIRST;
+        assertEq(IntentEvaluator.check(_intent(c, s_user, s_keeper)), IntentEvaluator.OK, "first");
+    }
+
+    /// An ERC721 asset is the committed token, not the collection: another token of the collection
+    /// held by the owner doesn't meet a floor on it.
+    ///   terms: 0 BALANCE(nft #7, owner), 1 CONST 1
+    function test_Erc721Balance_CountsTheCommittedToken() external {
+        MockERC721 nft = new MockERC721("NFT", "NFT");
+        nft.mint(s_user, 8);
+        nft.mint(s_stranger, 7);
+        Constraints memory c = _constraints(address(0));
+        c.assets = new Asset[](2);
+        c.assets[0] = _erc20(address(s_tokenIn));
+        c.assets[1] = Asset({ kind: Codes.ERC721, chainId: block.chainid, token: address(nft), id: 7 });
+        c.terms = new Term[](2);
+        c.terms[0] = _term(Codes.OP_BALANCE, 1, Codes.OWNER, 0);
+        c.terms[1] = _term(Codes.OP_CONST, 0, 0, 1);
+        c.predicates = new Predicate[](1);
+        c.predicates[0] = _pred(Codes.CMP_GTE, 0, 1);
+        c.rules = new Rule[](1);
+        c.rules[0] = _rule(_input(0, AMOUNT_A), _one(0), NONE, NONE, Codes.DRAIN);
+        c.rules[0].routing = Codes.ROUTE_NONE;
+        c.lifetime.count = 1;
+        Intent memory intent = _intent(c, s_user, s_keeper);
+        bytes32 root = _root(intent);
+        _fund(root, AMOUNT_A);
+
+        vm.expectRevert(abi.encodeWithSelector(IntentEvaluator.PredicateFailed.selector, uint16(0)));
+        _run(s_keeper, root, _execution(intent));
+
+        vm.prank(s_stranger);
+        nft.transferFrom(s_stranger, s_user, 7);
+        _run(s_keeper, root, _execution(intent));
+    }
+
+    function _append(Rule[] memory rules, Rule memory rule) internal pure returns (Rule[] memory out) {
+        out = new Rule[](rules.length + 1);
+        for (uint256 i; i < rules.length; ++i) {
+            out[i] = rules[i];
+        }
+        out[rules.length] = rule;
     }
 }

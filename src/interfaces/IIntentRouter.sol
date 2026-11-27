@@ -8,7 +8,7 @@ interface IIntentRouter {
     event IntentCancelled(address indexed owner, uint256 indexed nonce);
 
     /// @param router Used only when the intent's constraints name no router
-    /// @param routes Keeper bytes per rule, used only by rules without a committed route
+    /// @param routes Keeper bytes per rule, used only by ROUTE_KEEPER rules
     /// @param contexts Guardian context per handoff. Its first word is the call value the handoff
     ///        forwards from msg.value, the keeper's messaging fee; the values add up to msg.value.
     function executeIntent(

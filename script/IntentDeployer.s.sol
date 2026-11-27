@@ -36,8 +36,9 @@ contract IntentDeployer is IntentDeployment, KeeperWalletDeployment {
     }
 
     /// The deployer owns the wallet at first so it can authorize the executors, then hands it to the
-    /// chain owner, who completes the two-step transfer with acceptOwnership(). A wallet already at
-    /// the address is left as it is.
+    /// chain owner, who completes the two-step transfer with acceptOwnership(). The init code is
+    /// public, so anyone may have created the wallet first (still the deployer's): whatever setup is
+    /// missing is finished while the deployer owns it, and the end state is checked either way.
     function _deployWallet(address owner) private returns (KeeperWallet wallet) {
         // Read the deployer inside a broadcast: outside one, readCallers gives the simulation sender,
         // which is forge's default sender unless --sender is passed, not the account that signs.
@@ -46,19 +47,27 @@ contract IntentDeployer is IntentDeployment, KeeperWalletDeployment {
         (, address deployer,) = vm.readCallers();
         vm.stopBroadcast();
         bytes memory code = abi.encodePacked(type(KeeperWallet).creationCode, abi.encode(deployer));
-        bool existed = _predicted(WALLET_SALT, code).code.length != 0;
         wallet = KeeperWallet(payable(_deploy(WALLET_SALT, code)));
-        if (existed) {
-            return wallet;
-        }
 
         address[] memory executors = _executors();
-        vm.startBroadcast();
+        if (wallet.owner() == deployer) {
+            vm.startBroadcast();
+            for (uint256 i = 0; i < executors.length; ++i) {
+                // forge-lint: disable-next-line(calls-loop)
+                if (!wallet.executors(executors[i])) {
+                    // forge-lint: disable-next-line(calls-loop)
+                    wallet.setExecutor(executors[i], true);
+                }
+            }
+            if (wallet.pendingOwner() != owner) {
+                wallet.transferOwnership(owner);
+            }
+            vm.stopBroadcast();
+        }
         for (uint256 i = 0; i < executors.length; ++i) {
             // forge-lint: disable-next-line(calls-loop)
-            wallet.setExecutor(executors[i], true);
+            require(wallet.executors(executors[i]), "keeper wallet: executor missing");
         }
-        wallet.transferOwnership(owner);
-        vm.stopBroadcast();
+        require(wallet.owner() == owner || wallet.pendingOwner() == owner, "keeper wallet: not handed to the owner");
     }
 }

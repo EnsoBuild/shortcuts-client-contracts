@@ -36,7 +36,7 @@ struct Run {
     address caller; // the executing keeper, paid the rule fees
     address records; // the ephemeral factory holding this executor's record; address(0) = caller keeps it
     address router; // keeper's router, used only when the constraints name none
-    bytes[] routes; // keeper bytes per rule, used only by rules without a committed route
+    bytes[] routes; // keeper bytes per rule, used only by ROUTE_KEEPER rules
     bytes[] contexts; // keeper context per handoff; its first word is the handoff's share of `value`
     uint256 value; // the keeper's call value: messaging fees, all forwarded to guardians
 }
@@ -120,11 +120,6 @@ library IntentEvaluator {
         if (c.patterns.length > 0) {
             return UNSUPPORTED; // trace facts are attestation-only
         }
-        for (uint256 i; i < c.assets.length; ++i) {
-            if (c.assets[i].kind > Codes.POSITION) {
-                return MALFORMED;
-            }
-        }
         for (uint256 i; i < c.sources.length; ++i) {
             Source memory s = c.sources[i];
             if (s.kind == Codes.ATTESTED) {
@@ -145,6 +140,9 @@ library IntentEvaluator {
                 return MALFORMED;
             }
         }
+        if (!_unique(c, intent.chainId)) {
+            return MALFORMED;
+        }
         (uint256[] memory post, bool[] memory consumed, uint8 termStatus) = _checkTerms(c);
         if (termStatus != OK) {
             return termStatus;
@@ -161,6 +159,36 @@ library IntentEvaluator {
             return MALFORMED; // a default leaf only refunds
         }
         return _checkRules(c, post, consumed);
+    }
+
+    /// Assets are of a known kind, and assets and refund entries are each listed once. What a rule
+    /// consumes is keyed on the asset's index, so one token under two indices would enter two rules
+    /// under ALL matching, and a refund entry listed twice would pay its fee twice. Asset chain 0 is
+    /// the leaf's own chain.
+    function _unique(Constraints memory c, uint256 chainId) private pure returns (bool) {
+        for (uint256 i; i < c.assets.length; ++i) {
+            Asset memory a = c.assets[i];
+            if (a.kind > Codes.POSITION) {
+                return false;
+            }
+            for (uint256 j; j < i; ++j) {
+                Asset memory b = c.assets[j];
+                if (
+                    a.kind == b.kind && a.token == b.token && a.id == b.id
+                        && (a.chainId == 0 ? chainId : a.chainId) == (b.chainId == 0 ? chainId : b.chainId)
+                ) {
+                    return false;
+                }
+            }
+        }
+        for (uint256 i; i < c.refunds.length; ++i) {
+            for (uint256 j; j < i; ++j) {
+                if (c.refunds[i].asset == c.refunds[j].asset) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     /// A rule's inputs: valid assets and price sources, and a threshold within them.
@@ -312,10 +340,16 @@ library IntentEvaluator {
         uint256 covered = 0;
         uint256 handed = 0;
         uint256 measured = 0;
+        uint256 routed = 0;
+        bool keeper = false;
         for (uint256 r; r < c.rules.length; ++r) {
             Rule memory rule = c.rules[r];
             if (rule.consume > Codes.DRAIN) {
                 return MALFORMED;
+            }
+            if (rule.routing != Codes.ROUTE_NONE) {
+                ++routed;
+                keeper = keeper || rule.routing == Codes.ROUTE_KEEPER;
             }
             uint8 status = _checkInputs(c, rule);
             if (status != OK) {
@@ -419,12 +453,18 @@ library IntentEvaluator {
                 return CUSTODIAL;
             }
         }
+        // Outcomes are measured once, after every route. Under ALL matching another route could
+        // deliver what a keeper rule's floor measures, and the keeper's route keep that rule's input.
+        if (c.matching == Codes.MATCH_ALL && keeper && routed > 1) {
+            return MALFORMED;
+        }
         return OK;
     }
 
-    /// Every OR group of a keeper-routed rule's outcome holds at least one candidate bound: a
-    /// handoff, or a lower bound on post-state against a pre-state value. The value's sign is
-    /// checked at execution.
+    /// Every OR group of a keeper-routed rule's outcome holds at least one candidate bound: a lower
+    /// bound on post-state against a pre-state value. The value's sign is checked at execution. A
+    /// handoff is no bound here: a guardian binds what it delivers, not what the route left it, so
+    /// the rule states that with a floor (comparisons run after the routes, before the handoffs).
     function _bounded(Constraints memory c, Rule memory rule, uint256[] memory post) private pure returns (bool) {
         uint256 seen = 0;
         uint256 bounded = 0;
@@ -440,9 +480,6 @@ library IntentEvaluator {
     }
 
     function _candidate(Predicate memory p, uint256[] memory post) private pure returns (bool) {
-        if (p.cmp == Codes.CMP_ACCEPTED) {
-            return true;
-        }
         return (p.cmp == Codes.CMP_GTE || p.cmp == Codes.CMP_GT || p.cmp == Codes.CMP_EQ) && post[p.lhs] != 0
             && post[p.rhs] == 0;
     }
@@ -515,13 +552,15 @@ library IntentEvaluator {
         }
         _payFees(c, run, s);
         _routes(c, run, s);
+        // Outcomes are measured after the routes and before the handoffs, so a floor sees what a
+        // route left for a guardian, whatever the guardian then makes of it.
+        s.postPhase = true;
+        _outcomes(c, run, s);
         _handoffs(c, run, s);
         // Every wei the keeper sent went to a guardian: none is left for the holder to keep.
         if (_reserved() != 0) {
             revert WrongValue();
         }
-        s.postPhase = true;
-        _outcomes(c, run, s);
         if (c.frame == Codes.FRAME_STRICT) {
             _frame(c, run, s);
         }
@@ -747,15 +786,11 @@ library IntentEvaluator {
                 Predicate memory p = c.predicates[rule.then[j]];
                 uint256 bit = uint256(1) << p.group;
                 seen |= bit;
-                bool handoff = p.cmp == Codes.CMP_ACCEPTED;
                 if (
-                    handoff
-                        || ((p.cmp == Codes.CMP_GTE || p.cmp == Codes.CMP_EQ || p.cmp == Codes.CMP_GT)
-                            && s.post[p.lhs]
-                            && !s.post[p.rhs])
+                    (p.cmp == Codes.CMP_GTE || p.cmp == Codes.CMP_EQ || p.cmp == Codes.CMP_GT) && s.post[p.lhs]
+                        && !s.post[p.rhs]
                 ) {
-                    // A handoff bounds what its guardian must deliver: its frozen minimum.
-                    int256 floor = _eval(c, run, s, handoff ? c.handoffs[p.lhs].minAmount : p.rhs, r);
+                    int256 floor = _eval(c, run, s, p.rhs, r);
                     if (floor > 0 || (p.cmp == Codes.CMP_GT && floor == 0)) {
                         bounded |= bit;
                     }
@@ -1008,7 +1043,9 @@ library IntentEvaluator {
                 if (p.cmp == Codes.CMP_CONSUMED_WITHIN || failed & bit != 0) {
                     continue;
                 }
-                bool ok = p.cmp == Codes.CMP_ACCEPTED ? s.accepted[p.lhs] : _compare(c, run, s, p, r);
+                // Every handoff of an active rule runs next, and one its guardian refuses reverts the
+                // execution: an ACCEPTED holds whenever the execution completes.
+                bool ok = p.cmp == Codes.CMP_ACCEPTED || _compare(c, run, s, p, r);
                 if (!ok) {
                     failed |= bit;
                 }
@@ -1301,6 +1338,9 @@ library IntentEvaluator {
             return account == address(this) ? account.balance - _reserved() : account.balance;
         } else if (kind == Codes.ERC1155) {
             return IERC1155(a.token).balanceOf(account, a.id);
+        } else if (kind == Codes.ERC721) {
+            // The committed token, not the collection: 1 when `account` holds it.
+            return IERC721(a.token).ownerOf(a.id) == account ? 1 : 0;
         }
         return IERC20(a.token).balanceOf(account);
     }

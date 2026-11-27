@@ -7,10 +7,14 @@ import { BridgeConfig } from "./BridgeConfig.sol";
 /// Salted CREATE2 with this chain's configuration from BridgeConfig. The address differs per chain;
 /// each chain's leaf names its own guardian.
 contract BridgeGuardianDeployer is BridgeConfig {
+    address internal constant PERMIT2 = 0x000000000022D473030F116dDEE9F6B43aC78BA3;
+
     function run() public returns (BridgeGuardian guardian) {
         _requireSupported();
         GuardianConfig memory config = _guardianConfig();
         require(config.tokenMessenger != address(0) || config.spokePool != address(0), "no bridge on this chain");
+        // Subsidies are pulled through Permit2 at its canonical address (BridgeGuardian.PERMIT2).
+        require(PERMIT2.code.length != 0, "Permit2 is not deployed");
         _checkLocal(config);
 
         guardian = BridgeGuardian(_deploy(GUARDIAN_SALT, _guardianCreationCode(config)));

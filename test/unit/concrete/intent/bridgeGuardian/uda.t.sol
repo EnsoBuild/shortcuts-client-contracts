@@ -314,6 +314,94 @@ contract BridgeGuardian_Uda_Test is EphemeralIntentExecutor_Unit_Concrete_Test {
 
     /// A handoff is accepted once per execution: a second rule naming it would pass on the first
     /// rule's acceptance with nothing of its own handed over.
+    // A keeper swap, then the guardian
+
+    /// tokenIn swapped by the keeper's route into USDT, then bridged through Across. The rule's bound
+    /// is a floor on what the route left, 99.7% of what it consumed, measured before the handoff: the
+    /// guardian's own floor binds only the output the keeper declares.
+    ///   assets: 0 tokenIn, 1 USDT here, 2 USDT on Arbitrum
+    ///   terms: 0 CONSUMED(tokenIn), 1 MUL_BPS(0, 9970), 2 DELTA(USDT, holder), 3 NOW, 4 CONST window,
+    ///          5 ADD(3, 4)
+    ///   predicates: 0 ACCEPTED(0), 1 GTE(2, 1)
+    function _swapThenAcross() internal view returns (Intent memory) {
+        Constraints memory c = _constraints(address(s_router));
+        c.assets = new Asset[](3);
+        c.assets[0] = _erc20(address(s_tokenIn));
+        c.assets[1] = _erc20(address(s_usdt));
+        c.assets[2] = Asset({ kind: Codes.ERC20, chainId: ARBITRUM, token: s_usdtArbitrum, id: 0 });
+        c.sources = new Source[](1);
+        c.sources[0] =
+            Source({ kind: Codes.GUARDIAN, target: address(s_guardian), config: abi.encode(uint8(Level.FORWARD)) });
+        c.terms = new Term[](6);
+        c.terms[0] = _term(Codes.OP_CONSUMED, 0, 0, 0);
+        c.terms[1] = _term(Codes.OP_MUL_BPS, 0, 0, 9970);
+        c.terms[2] = _term(Codes.OP_DELTA, 1, Codes.HOLDER, 0);
+        c.terms[3] = _term(Codes.OP_NOW, 0, 0, 0);
+        c.terms[4] = _term(Codes.OP_CONST, 0, 0, 6 hours);
+        c.terms[5] = _term(Codes.OP_ADD, 3, 4, 0);
+        c.handoffs = new Handoff[](1);
+        c.handoffs[0] = Handoff({
+            source: 0,
+            chainId: ARBITRUM,
+            method: keccak256("across"),
+            recipient: s_user,
+            refund: s_user,
+            input: 1,
+            asset: 2,
+            minAmount: 1,
+            deadline: 5
+        });
+        c.predicates = new Predicate[](2);
+        c.predicates[0] = _pred(Codes.CMP_ACCEPTED, 0, 0);
+        c.predicates[1] = _pred(Codes.CMP_GTE, 2, 1);
+        c.rules = new Rule[](1);
+        c.rules[0] = _rule(_input(0, DEPOSIT), _two(0, 1), NONE, NONE, Codes.DRAIN);
+        return _intent(c, s_user, s_keeper);
+    }
+
+    function _acrossOnly(Intent memory intent, uint256 outputAmount) internal view returns (Execution memory e) {
+        e = _withRoute(_execution(intent), hex"c0ffee");
+        e.contexts = new bytes[](1);
+        BridgeGuardian.Subsidy memory none;
+        e.contexts[0] = abi.encode(
+            uint256(0), keccak256("across"), abi.encode(outputAmount, uint32(block.timestamp + 2 hours), none)
+        );
+    }
+
+    function test_KeeperSwap_ThenAcross_HandsTheWholeRouteOutput() external {
+        Intent memory intent = _swapThenAcross();
+        bytes32 root = _root(intent);
+        address at = _fund(root, DEPOSIT);
+        s_usdt.mint(address(s_router), DEPOSIT);
+        s_router.addOut(address(s_usdt), 99.8e6, at);
+
+        _run(s_keeper, root, _acrossOnly(intent, 99.7e6));
+        MockAcrossSpokePool.Deposit memory d = s_spokePool.last();
+        assertEq(d.inputAmount, 99.8e6, "everything the route left");
+        assertEq(d.outputAmount, 99.7e6, "the keeper's output, at the floor");
+        assertEq(s_usdt.balanceOf(at), 0, "drained");
+    }
+
+    /// The route keeps the swap's output and leaves one unit; the declared Across output still meets
+    /// the guardian's floor. The floor on the route's output refuses it before any deposit.
+    function test_KeeperSwap_RouteKeepsTheOutput_Reverts() external {
+        Intent memory intent = _swapThenAcross();
+        bytes32 root = _root(intent);
+        address at = _fund(root, DEPOSIT);
+        s_usdt.mint(address(s_router), DEPOSIT);
+        s_router.addOut(address(s_usdt), 1, at);
+
+        vm.expectRevert(abi.encodeWithSelector(IntentEvaluator.PredicateFailed.selector, uint16(0)));
+        _run(s_keeper, root, _acrossOnly(intent, 99.7e6));
+    }
+
+    /// Without the floor, the handoff alone bounds nothing a keeper route left: the leaf is refused.
+    function test_KeeperSwap_HandoffAloneIsNoBound() external view {
+        Intent memory intent = _swapThenAcross();
+        intent.constraints.rules[0].then = _one(0);
+        assertEq(IntentEvaluator.check(intent), IntentEvaluator.CUSTODIAL, "status");
+    }
+
     function test_TwoRulesNamingOneHandoff_IsMalformed() external view {
         Intent memory intent = _uda();
         intent.constraints.rules[1].then = _one(0);

@@ -103,7 +103,7 @@ contract EphemeralIntentExecutor {
             _refund(intent, e.sweep, caller, beneficiary, status != IntentEvaluator.UNBOUNDED);
             return;
         }
-        // Tokens outside the input set always go back to the owner.
+        // Tokens the caller lists in its sweep that are not rule inputs go back to the owner.
         for (uint256 i; i < e.sweep.length; ++i) {
             if (!_isInput(intent, e.sweep[i])) {
                 _sweep(e.sweep[i], beneficiary);

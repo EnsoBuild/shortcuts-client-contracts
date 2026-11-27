@@ -180,6 +180,15 @@ approval would go to a router the keeper chooses.
 - **Present.** An input is present when the holder's pre-execution holding is at
   least its minimum, and is non-zero when the minimum is zero. ERC721 presence
   means the holder owns the committed token id.
+- **ERC721 holdings.** `BALANCE` and `DELTA` on an ERC721 asset count the
+  committed token: 1 when `ownerOf(id)` is the account, otherwise 0. A token
+  that doesn't exist makes `ownerOf` revert, and the execution with it (liveness
+  only).
+- **Unique entries.** An asset (kind, token, id, and chain, where chain 0 is the
+  leaf's own) and a refund entry are each listed once; a repeat gives
+  `MALFORMED`. What a rule consumes is keyed on the asset's index, so one token
+  under two indices would enter two rules under `MATCH_ALL`, and a refund entry
+  listed twice would pay its fee twice.
 - **Active.** A rule is active when its present inputs reach the threshold and
   its `when` guard holds. A rule with no inputs depends on its guard alone.
   - `MATCH_ALL` activates every qualifying rule.
@@ -196,6 +205,12 @@ approval would go to a router the keeper chooses.
   the same post-state view. Either gives `MALFORMED`. Otherwise one delivery
   could satisfy two rules. The key is the asset, not the account, so two rules
   that pay one asset to two accounts are also refused.
+- **One routed rule beside a keeper route.** Under `MATCH_ALL`, a leaf with a
+  `ROUTE_KEEPER` rule has no other routed rule (`MALFORMED`). Outcomes are
+  measured once, after every route, and a committed route's effects aren't known
+  to `check`: it could deliver what the keeper rule's floor measures while the
+  keeper's route keeps that rule's input. `MATCH_FIRST` runs one rule, so it may
+  mix them.
 - **Size.** `check` caps handoffs at 256, and assets plus views at 256.
 - **Consumption.** `EXACT` consumes the input's minimum. `DRAIN` consumes the
   whole pre-execution holding.
@@ -236,8 +251,11 @@ Phase rules:
   references is therefore computed before anything moves, including terms in OR
   groups whose other members have already failed.
 
-- Reading a post-state term before the routes and handoffs finish reverts
-  `NotExecutable`.
+- **Order.** Fees, then routes, then the `then` comparisons and counter writes,
+  then the handoffs, then the strict frame. Post-state terms are read after the
+  routes and before the handoffs, so a floor sees what a route left for a
+  guardian, and no predicate sees what a handoff takes.
+- Reading a post-state term before the routes finish reverts `NotExecutable`.
 
 ### 3.5 Predicates
 
@@ -245,7 +263,9 @@ Phase rules:
 - `when` guards follow the same grouping. They may only use comparisons, on
   terms that are pre-state and don't depend on what the rules consume. So the
   set of active rules is fixed before the keeper acts.
-- `CMP_ACCEPTED` holds when its handoff was accepted.
+- `CMP_ACCEPTED` holds whenever the execution completes: every handoff an active
+  rule names runs after the comparisons, and a handoff its guardian refuses
+  reverts the execution.
 - `CMP_CONSUMED_WITHIN` names a `Consume`. The counter is written only for the
   lowest passing group, and the counter itself reverts `CapExceeded`.
 - No passing group reverts `PredicateFailed(rule)`.
@@ -264,14 +284,20 @@ approved immediately before the call and revoked immediately after.
 
 The custody test applies to `ROUTE_KEEPER` rules only. It runs in two halves:
 
-- **Static (`_bounded`).** Every OR group of `then` must contain either a
-  handoff acceptance or a lower bound (`GTE`, `GT` or `EQ`) with a post-state
-  left side and a pre-state right side. Failing gives `CUSTODIAL`.
+- **Static (`_bounded`).** Every OR group of `then` must contain a lower bound
+  (`GTE`, `GT` or `EQ`) with a post-state left side and a pre-state right side.
+  Failing gives `CUSTODIAL`.
 - **Runtime (`_positive`).** That right side must be positive. A `GT` bound may
   also be zero. A spend cap (a negative floor) bounds nothing. Comparisons whose
-  right side is post-state are skipped, as the static half skips them. A handoff
-  acceptance counts only when the handoff's frozen `minAmount` is above zero.
-  Failing gives `UNBOUNDED`.
+  right side is post-state are skipped, as the static half skips them. Failing
+  gives `UNBOUNDED`.
+
+A handoff is no bound here. A guardian binds what it delivers, not what the
+route left it: Across checks only the output the keeper declares, so a route
+could keep the input and hand over one unit. A rule that swaps and then bridges
+states the swap's floor on the handed asset at the holder, such as
+`DELTA(handed, HOLDER) ≥ MUL_BPS(CONSUMED(input), 9970)`. It is measured after
+the route and before the handoff takes it, so it holds for any bridge.
 
 The test is structural. It checks that a bound exists, not what the bound
 measures.
@@ -726,6 +752,37 @@ anything is funded.
   is liveness only. The owner signs the `DRAIN` code.
 - **A zero `keeper` means anyone may execute.** The outcome bounds are then the
   owner's only protection. The SDK lints `keeper-zero`.
+- **No split above a bridge limit.** `DRAIN` hands the whole holding in one
+  bridge call. A holding above CCTP's per-message burn limit never executes; the
+  owner refunds or routes it.
+- **One fee per execution.** An `EXACT` rule pays its fee on every run, so a
+  deposit consumed in several runs pays several fees.
+- **An Across output above the deposit is accepted.** The guardian holds no
+  decimals, so it can't cap the output. No relayer fills such a deposit, and
+  Across refunds the owner after `fillDeadline`: a delay the keeper can cause,
+  no loss.
+- **`MATCH_ALL` couples its rules.** Every active rule runs in one execution, so
+  one that can't (a guardian refusing its context, a reverting read) reverts the
+  others too. A small deposit of another rule's input activates that rule.
+- **The owner controls its address on every chain.** Owner arms, refunds and the
+  Across depositor use the leaf's owner on its own chain. A smart-account owner
+  missing on a chain needs a per-chain owner there (the SDK's `owners`).
+- **A committed route needs no outcome bound.** The owner signed its bytes. The
+  keeper still chooses the block.
+- **Stray tokens wait.** With no active rule the keeper can't execute, so a
+  token that is no rule's input waits for the owner's refund, a later qualifying
+  deposit, or the deadline refund.
+- **Across slow fills.** Deposits name no exclusivity, so anyone may request a
+  slow fill, which pays the deposit's input less the LP fee whatever the output.
+  A subsidized deposit's input is the handed amount plus the fee, so a slow fill
+  still delivers the handed amount while the fee covers the LP fee.
+- **A subsidy signs the exact handed amount.** A deposit arriving before the
+  keeper's transaction changes the amount, and the payer's signature no longer
+  matches: the keeper signs again. Liveness only.
+- **Same-transaction `SELFDESTRUCT`.** An address is reused because its executor
+  is created and destroyed in one transaction (EIP-6780). A fork that removed
+  that exemption would leave each address able to run once; there is no guard
+  for it.
 
 ---
 
@@ -737,7 +794,8 @@ anything is funded.
    Nothing on-chain bounds its size.
 2. **Uncovered chains.** Without a default leaf, a deposit on a chain the tree
    doesn't cover reverts `InvalidProof` for everyone, owner included. The SDK
-   template's `default` is optional today.
+   requires a template's `default` leaf; a tree built by other means may lack
+   one.
 3. **The custody test is structural.** It accepts any post-state lower bound
    with a positive pre-state floor. That includes bounds on a third party's
    balance, or on a view the keeper's route can move. What the bound measures is
@@ -807,13 +865,18 @@ Unit tests:
   - `constrained.t.sol`: every `UNSUPPORTED`, `CUSTODIAL` and `UNBOUNDED`
     refusal, statically and at runtime; a routed rule without inputs; a
     post-state comparison beside a bound.
-  - `pair.t.sol`: thresholds, matching, fee candidates.
+  - `pair.t.sol`: thresholds, matching, fee candidates, one token under two
+    indices and a refund entry listed twice (`MALFORMED`), a keeper route beside
+    a committed route (`MALFORMED` under `MATCH_ALL` only), and an ERC721 floor
+    on the committed token id.
   - `terms.t.sol`: oracle value floor, staleness, post-view floor, counters, and
     a pre-state view fixed before a committed route.
   - `handoff.t.sol`: amount, context, level, `EXACT`, a handoff minimum fixed
-    before a keeper route, and messaging fees: the fee forwarded from the
-    context word, the owner's native never forwarded, unspent value reverting,
-    and the value returned to the caller on refund.
+    before a keeper route, a keeper route bounded only by its handoff
+    (`CUSTODIAL`), its floor measured before the handoff (a route keeping the
+    output reverts `PredicateFailed`), and messaging fees: the fee forwarded
+    from the context word, the owner's native never forwarded, unspent value
+    reverting, and the value returned to the caller on refund.
   - `lifetime.t.sol`: once, scheduled, counted, unrecorded standing.
   - `owner.t.sol`: owner refund and route; a zero owner gets no owner arms.
   - `refund.t.sol`: deadline refunds, refund-only chains, the default leaf,
@@ -846,7 +909,11 @@ Unit tests:
   intent address and the intent's id). On that template it also covers two rules
   naming one handoff or comparing one balance change (`MALFORMED`), a handoff
   minimum of zero, and the refund order against an owner the token blocks
-  (`MockBlockingERC20`, a token with a blocklist as USDC and USDT have).
+  (`MockBlockingERC20`, a token with a blocklist as USDC and USDT have). A
+  keeper swap then runs through the guardian to Across: the whole route output
+  is deposited, a route that keeps the output and hands one unit reverts on the
+  swap floor though its declared output meets the guardian's, and the handoff
+  alone is no bound (`CUSTODIAL`).
 
 Forge runs each top-level test call as its own transaction here, so transient
 storage doesn't persist between calls in a test. The lock test runs its sequence
@@ -871,9 +938,9 @@ accept it through Permit2.
 
 ## 11. Open items
 
-- **SDK controls behind §9.1–9.4:** a bound on leaf size, a required default
-  leaf, lint rules on what custody bounds measure, and a lint rejecting
-  `DELTA`/`POST_VIEW` bounds on accounts an outside party can credit.
+- **SDK controls behind §9.1, 9.3 and 9.4:** a bound on leaf size, lint rules on
+  what custody bounds measure, and a lint rejecting `DELTA`/`POST_VIEW` bounds
+  on accounts an outside party can credit.
 - **SDK interface.** The SDK must follow the current `Accepted` ABI and topic,
   the context's leading value word, the CCTP and Across params with their
   subsidy, handoff minimums in the delivered token's units, and the router and
@@ -882,11 +949,3 @@ accept it through Permit2.
   Dry-run against the live RPC first.
 - **Codecs.** The backend and alpha-scanners codecs must move to this format
   before anything is funded or signed.
-- **Source comments to correct:**
-  - `IIntentRouter.sol` and `IntentEvaluator.sol` say keeper bytes serve "rules
-    without a committed route"; they serve `ROUTE_KEEPER` rules only.
-  - The executor's sweep comment says unconsumed tokens "always go back to the
-    owner"; only the caller's sweep list does.
-  - `IIntent.sol` states field rules that `check` doesn't enforce: `request`
-    only under `ROUTE_KEEPER`, a handoff `refund` that is never the intent
-    address, and `Asset.chainId == Handoff.chainId`.

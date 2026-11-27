@@ -107,7 +107,7 @@ struct Rule {
     uint8 consume; // Codes.EXACT | Codes.DRAIN
     uint8 routing; // Codes.ROUTE_NONE | ROUTE_COMMITTED | ROUTE_KEEPER
     bytes route; // committed shortcut data for the router; ROUTE_COMMITTED only
-    Request request; // what the keeper builds this rule's route from; ROUTE_KEEPER only
+    Request request; // what the keeper builds this rule's route from; only ROUTE_KEEPER rules use it
 }
 
 struct Request {
@@ -135,9 +135,10 @@ struct Handoff {
     uint256 chainId; // where delivery happens; may be the execution chain
     bytes32 method; // keccak256 of the delivery method's name; 0 = any
     address recipient;
-    address refund; // receives refunds the delivery method itself makes; never the intent address
+    address refund; // receives refunds the delivery method makes; the intent address would re-trigger
+    // the rules (BridgeGuardian refuses it for Across; the SDK lints it)
     uint16 input; // source-chain asset handed to the guardian
-    uint16 asset; // delivered asset (Asset.chainId == chainId)
+    uint16 asset; // delivered asset, on `chainId` (the SDK lints it; check doesn't)
     uint16 minAmount; // term index
     uint16 deadline; // term index
 }

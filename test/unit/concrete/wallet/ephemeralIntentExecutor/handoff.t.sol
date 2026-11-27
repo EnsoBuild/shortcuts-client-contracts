@@ -158,8 +158,11 @@ contract EphemeralIntentExecutor_Handoff_Test is EphemeralIntentExecutor_Unit_Co
     }
 
     /// After a keeper route, the handoff's minimum reads a view the route moves: it is fixed before
-    /// the route runs. Assets: 0 tokenIn, 1 tokenOut here, 2 tokenOut there.
-    ///   terms: 0 CONST 200, 1 PRE_VIEW(stranger's tokenOut), 2 SUB(0, 1), 3 NOW, 4 CONST window, 5 ADD(3, 4)
+    /// the route runs. The rule's bound is a floor on what the route left at the holder.
+    /// Assets: 0 tokenIn, 1 tokenOut here, 2 tokenOut there.
+    ///   terms: 0 CONST 200, 1 PRE_VIEW(stranger's tokenOut), 2 SUB(0, 1), 3 NOW, 4 CONST window, 5 ADD(3, 4),
+    ///          6 DELTA(tokenOut, holder)
+    ///   predicates: 0 ACCEPTED(0), 1 GTE(6, 0)
     function test_Minimum_IsFixedBeforeTheRoute() external {
         Constraints memory c = _constraints(address(s_router));
         c.assets = new Asset[](3);
@@ -173,13 +176,14 @@ contract EphemeralIntentExecutor_Handoff_Test is EphemeralIntentExecutor_Unit_Co
         c.views[0] = View({
             target: address(s_tokenOut), selector: IERC20.balanceOf.selector, args: abi.encode(s_stranger), word: 0
         });
-        c.terms = new Term[](6);
+        c.terms = new Term[](7);
         c.terms[0] = _term(Codes.OP_CONST, 0, 0, 200 ether);
         c.terms[1] = _term(Codes.OP_PRE_VIEW, 0, 0, 0);
         c.terms[2] = _term(Codes.OP_SUB, 0, 1, 0);
         c.terms[3] = _term(Codes.OP_NOW, 0, 0, 0);
         c.terms[4] = _term(Codes.OP_CONST, 0, 0, 6 hours);
         c.terms[5] = _term(Codes.OP_ADD, 3, 4, 0);
+        c.terms[6] = _term(Codes.OP_DELTA, 1, Codes.HOLDER, 0);
         c.handoffs = new Handoff[](1);
         c.handoffs[0] = Handoff({
             source: 0,
@@ -192,10 +196,11 @@ contract EphemeralIntentExecutor_Handoff_Test is EphemeralIntentExecutor_Unit_Co
             minAmount: 2,
             deadline: 5
         });
-        c.predicates = new Predicate[](1);
+        c.predicates = new Predicate[](2);
         c.predicates[0] = _pred(Codes.CMP_ACCEPTED, 0, 0);
+        c.predicates[1] = _pred(Codes.CMP_GTE, 6, 0);
         c.rules = new Rule[](1);
-        c.rules[0] = _rule(_input(0, DEPOSIT), _one(0), NONE, NONE, Codes.DRAIN);
+        c.rules[0] = _rule(_input(0, DEPOSIT), _two(0, 1), NONE, NONE, Codes.DRAIN);
         Intent memory intent = _intent(c, s_user, s_keeper);
         bytes32 root = _root(intent);
         address holder = _fund(root, DEPOSIT);
@@ -205,5 +210,77 @@ contract EphemeralIntentExecutor_Handoff_Test is EphemeralIntentExecutor_Unit_Co
         _run(s_keeper, root, _withRoute(_execution(intent), hex"c0ffee"));
         assertEq(s_guardian.lastAmount(), 200 ether, "the route's output handed over");
         assertEq(s_guardian.lastObligation().minAmount, 200 ether, "200 less the stranger's pre-state holding");
+    }
+
+    /// A keeper-routed rule bounded only by its handoff is custodial: the guardian binds what it
+    /// delivers, not what the route left it.
+    function test_KeeperRoute_BoundedOnlyByTheHandoff_IsCustodial() external {
+        Intent memory intent = _swapThenBridge(0);
+        assertEq(IntentEvaluator.check(intent), IntentEvaluator.CUSTODIAL, "no floor on the route");
+    }
+
+    /// The floor on what the route left is measured before the handoff takes it: a route that keeps
+    /// the output fails the floor, whatever the bridge would make of the rest.
+    function test_KeeperRoute_FloorIsMeasuredBeforeTheHandoff() external {
+        Intent memory intent = _swapThenBridge(190 ether);
+        bytes32 root = _root(intent);
+        address holder = _fund(root, DEPOSIT);
+
+        s_router.addOut(address(s_tokenOut), 1, holder); // keeps the swap's output, hands one unit on
+        vm.expectRevert(abi.encodeWithSelector(IntentEvaluator.PredicateFailed.selector, uint16(0)));
+        _run(s_keeper, root, _withRoute(_execution(intent), hex"c0ffee"));
+    }
+
+    function test_KeeperRoute_FloorMet_HandsTheRouteOutput() external {
+        Intent memory intent = _swapThenBridge(190 ether);
+        bytes32 root = _root(intent);
+        address holder = _fund(root, DEPOSIT);
+
+        s_router.addOut(address(s_tokenOut), 200 ether, holder);
+        _run(s_keeper, root, _withRoute(_execution(intent), hex"c0ffee"));
+        assertEq(s_guardian.lastAmount(), 200 ether, "the whole route output handed over");
+        assertEq(s_tokenOut.balanceOf(holder), 0, "drained");
+    }
+
+    /// A keeper-routed swap of tokenIn into tokenOut, handed to the guardian for any method. With a
+    /// positive `floor`, the rule also bounds what the route left at the holder.
+    ///   terms: 0 CONST 1, 1 NOW, 2 CONST window, 3 ADD(1, 2), 4 DELTA(tokenOut, holder), 5 CONST floor
+    ///   predicates: 0 ACCEPTED(0), 1 GTE(4, 5)
+    function _swapThenBridge(uint256 floor) internal view returns (Intent memory) {
+        Constraints memory c = _constraints(address(s_router));
+        c.assets = new Asset[](3);
+        c.assets[0] = _erc20(address(s_tokenIn));
+        c.assets[1] = _erc20(address(s_tokenOut));
+        c.assets[2] = Asset({ kind: Codes.ERC20, chainId: DESTINATION, token: address(s_tokenOut), id: 0 });
+        c.sources = new Source[](1);
+        c.sources[0] =
+            Source({ kind: Codes.GUARDIAN, target: address(s_guardian), config: abi.encode(uint8(Level.FORWARD)) });
+        c.terms = new Term[](6);
+        c.terms[0] = _term(Codes.OP_CONST, 0, 0, 1);
+        c.terms[1] = _term(Codes.OP_NOW, 0, 0, 0);
+        c.terms[2] = _term(Codes.OP_CONST, 0, 0, 6 hours);
+        c.terms[3] = _term(Codes.OP_ADD, 1, 2, 0);
+        c.terms[4] = _term(Codes.OP_DELTA, 1, Codes.HOLDER, 0);
+        c.terms[5] = _term(Codes.OP_CONST, 0, 0, floor);
+        c.handoffs = new Handoff[](1);
+        c.handoffs[0] = Handoff({
+            source: 0,
+            chainId: DESTINATION,
+            method: bytes32(0),
+            recipient: s_user,
+            refund: s_user,
+            input: 1,
+            asset: 2,
+            minAmount: 0,
+            deadline: 3
+        });
+        c.predicates = new Predicate[](floor > 0 ? 2 : 1);
+        c.predicates[0] = _pred(Codes.CMP_ACCEPTED, 0, 0);
+        if (floor > 0) {
+            c.predicates[1] = _pred(Codes.CMP_GTE, 4, 5);
+        }
+        c.rules = new Rule[](1);
+        c.rules[0] = _rule(_input(0, DEPOSIT), floor > 0 ? _two(0, 1) : _one(0), NONE, NONE, Codes.DRAIN);
+        return _intent(c, s_user, s_keeper);
     }
 }
