@@ -22,5 +22,8 @@ contract BridgeGuardianDeployer is BridgeConfig {
             (uint32 domain, address usdc) = guardian.cctpDestinations(d.chainId);
             require(domain == d.domain && usdc == d.usdc, "destination mismatch");
         }
+        for (uint256 i; i < config.acrossDestinations.length; ++i) {
+            require(guardian.acrossDestinations(config.acrossDestinations[i]), "across destination mismatch");
+        }
     }
 }

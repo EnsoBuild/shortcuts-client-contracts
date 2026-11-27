@@ -575,9 +575,13 @@ EnsoRouter for exactly those amounts.
   - CCTP has no refund path and no depositor-signed amendment, so the CCTP leg
     has no counterpart to Across's refund checks.
 - **Across.**
-  - There is no route table. The obligation commits the delivered token and
-    chain, and any route is deposited. A route no relayer serves expires and
-    refunds the depositor, the owner.
+  - The destination must be in `acrossDestinations`, the chains with an Across
+    SpokePool, set at construction (`UnsupportedDestination`). Across refunds an
+    unfilled deposit through the destination's SpokePool, so a deposit to a
+    chain without one could never be refunded. The local chain is not listed.
+  - There is no token list. The obligation commits the delivered token, and any
+    token is deposited to a listed destination. A token no relayer serves
+    expires and refunds the depositor, the owner.
   - Params are `(uint256 outputAmount, uint32 fillDeadline, Subsidy subsidy)`.
   - The depositor (who receives Across refunds) is `obligation.refund`. It must
     be non-zero and must not be the caller (`RefundToCaller`), because a refund
@@ -589,9 +593,12 @@ EnsoRouter for exactly those amounts.
   - `minAmount` and `outputAmount` both count in the delivered token's units,
     and `outputAmount` must be at least `minAmount` (`BelowMinimum`). A template
     bridging across a decimals gap scales its floor with a term. The guardian
-    holds no decimals, so it can't cap the output at the deposit: an output the
-    deposit can't cover goes unfilled and refunds the owner after
-    `fillDeadline`, a delay the keeper can cause but no loss.
+    holds no decimals: the output token is on another chain, so an unscaled
+    floor and a scaled one look the same to it. The SDK lint
+    `handoff-floor-units` checks the scale off-chain, from decimals read on each
+    chain, when a template is loaded. The guardian also can't cap the output at
+    the deposit: an output the deposit can't cover goes unfilled and refunds the
+    owner after `fillDeadline`, a delay the keeper can cause but no loss.
   - `fillDeadline` must not be after the obligation's deadline
     (`DeadlineTooLate`), and must be at least 30 minutes ahead
     (`DeadlineTooEarly`).
@@ -658,15 +665,16 @@ address depends on the factory's. `IntentRouterDeployer` requires the factory to
 be deployed first.
 
 `BridgeConfig` holds the CCTP table (domain and native USDC) and the Across
-SpokePools; Across needs no token list. Before deploying, `_checkLocal` checks
-on-chain:
+chains (chain id and SpokePool); Across needs no token list. Each guardian takes
+every other listed chain as a destination of its method. Before deploying,
+`_checkLocal` checks on-chain:
 
 - the messenger's local domain;
 - a non-zero burn limit for USDC;
 - the SpokePool's `chainId`.
 
-After deploying, the deployer reads every CCTP destination back from the
-guardian.
+After deploying, the deployer reads every CCTP and Across destination back from
+the guardian.
 
 `IntentDeploymentsWriter` forks every `rpc_endpoints` entry. It lists each chain
 where the factory is deployed, and writes `deployments.json` into the intent
@@ -822,8 +830,10 @@ Unit tests:
   with fee value, unspent call value reverting, a route that executes an intent
   address reverting `Locked`, cancel, and the golden-vector `hash`.
 - **`test/unit/concrete/intent/bridgeGuardian/`:** every CCTP and Across check
-  against mocks, including any route being deposited, a floor in the delivered
-  token's units across a decimals gap, `DeadlineTooEarly`, `RefundNotOwner`, no
+  against mocks, including any token being deposited to a listed Across
+  destination, an unlisted or local Across destination refused (also with method
+  zero, where the keeper picks the bridge), a floor in the delivered token's
+  units across a decimals gap, `DeadlineTooEarly`, `RefundNotOwner`, no
   exclusive relayer, `ZeroAmount`, `UnexpectedValue`, the `Accepted` fields and
   receipts counting up. Subsidies run against Permit2 etched at its canonical
   address. For Across: a 1:1 deposit topped up by the fee, a signature for
@@ -868,7 +878,6 @@ accept it through Permit2.
   the context's leading value word, the CCTP and Across params with their
   subsidy, handoff minimums in the delivered token's units, and the router and
   factory addresses.
-- **Arc.** The Arc USDC row's `decimals()` is not confirmed on-chain.
 - **Tempo.** Deployment there is untested: anvil cannot estimate gas on a fork.
   Dry-run against the live RPC first.
 - **Codecs.** The backend and alpha-scanners codecs must move to this format

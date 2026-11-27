@@ -54,11 +54,14 @@ contract BridgeGuardian_Uda_Test is EphemeralIntentExecutor_Unit_Concrete_Test {
         s_spokePool = new MockAcrossSpokePool();
         BridgeGuardian.CctpDestination[] memory destinations = new BridgeGuardian.CctpDestination[](1);
         destinations[0] = BridgeGuardian.CctpDestination({ chainId: ARBITRUM, domain: 3, usdc: s_usdcArbitrum });
+        uint256[] memory acrossDestinations = new uint256[](1);
+        acrossDestinations[0] = ARBITRUM;
         s_guardian = new BridgeGuardian(
             ITokenMessengerV2(address(s_messenger)),
             address(s_usdc),
             destinations,
-            IAcrossSpokePool(address(s_spokePool))
+            IAcrossSpokePool(address(s_spokePool)),
+            acrossDestinations
         );
     }
 

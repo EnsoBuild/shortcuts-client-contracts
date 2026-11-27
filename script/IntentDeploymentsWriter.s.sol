@@ -112,6 +112,11 @@ contract IntentDeploymentsWriter is BridgeConfig {
         }
         if (config.spokePool != address(0)) {
             methods[n++] = "across";
+            string[] memory destinations = new string[](config.acrossDestinations.length);
+            for (uint256 i; i < destinations.length; ++i) {
+                destinations[i] = vm.toString(config.acrossDestinations[i]);
+            }
+            vm.serializeString(key, "acrossDestinations", destinations);
         }
         string memory entry = vm.serializeString(key, "methods", methods);
         return vm.serializeString(string.concat(key, "-set"), "bridge", entry);

@@ -18,6 +18,7 @@ contract BridgeGuardian_Unit_Concrete_Test is Test {
     uint256 internal constant ARBITRUM = 42_161;
     uint32 internal constant ARBITRUM_DOMAIN = 3;
     uint256 internal constant BNB = 56;
+    uint256 internal constant SONIC = 146;
 
     address internal s_intent = makeAddr("Intent"); // the caller: an intent address or a router
     address internal s_user = makeAddr("User");
@@ -45,11 +46,15 @@ contract BridgeGuardian_Unit_Concrete_Test is Test {
         BridgeGuardian.CctpDestination[] memory destinations = new BridgeGuardian.CctpDestination[](1);
         destinations[0] =
             BridgeGuardian.CctpDestination({ chainId: ARBITRUM, domain: ARBITRUM_DOMAIN, usdc: s_usdcArbitrum });
+        uint256[] memory acrossDestinations = new uint256[](2);
+        acrossDestinations[0] = ARBITRUM;
+        acrossDestinations[1] = BNB;
         s_guardian = new BridgeGuardian(
             ITokenMessengerV2(address(s_messenger)),
             address(s_usdc),
             destinations,
-            IAcrossSpokePool(address(s_spokePool))
+            IAcrossSpokePool(address(s_spokePool)),
+            acrossDestinations
         );
 
         s_usdc.mint(s_intent, AMOUNT);
@@ -315,21 +320,40 @@ contract BridgeGuardian_Unit_Concrete_Test is Test {
         assertEq(d.inputAmount, AMOUNT, "the handed amount, in its own");
     }
 
-    /// No route table: any chain and delivered token the intent commits to is deposited. A route no
-    /// relayer serves expires and refunds the owner.
-    function test_Across_AnyRoute() external {
-        s_usdt.mint(s_intent, AMOUNT);
-        Token memory usdt = _token(address(s_usdt));
-        bytes memory context = _acrossContext(99e6, uint32(block.timestamp + 2 hours));
-
-        Obligation memory chain = _obligation(s_guardian.ACROSS(), s_usdtArbitrum, 99e6);
-        chain.chainId = 10;
-        _accept(usdt, chain, context);
-        assertEq(s_spokePool.last().destinationChainId, 10, "another chain");
-
+    /// No token list: any delivered token the intent commits to on an Across destination is deposited.
+    /// A token no relayer serves expires and refunds the owner through the destination's SpokePool.
+    function test_Across_AnyToken() external {
         Obligation memory delivered = _obligation(s_guardian.ACROSS(), makeAddr("another token"), 99e6);
-        _accept(usdt, delivered, context);
+        _accept(_token(address(s_usdt)), delivered, _acrossContext(99e6, uint32(block.timestamp + 2 hours)));
         assertEq(s_spokePool.last().outputToken, bytes32(uint256(uint160(delivered.token))), "another token");
+    }
+
+    /// A chain without an Across SpokePool can't refund an unfilled deposit, so it is refused.
+    function test_Across_NotAnAcrossDestination_Reverts() external {
+        Obligation memory o = _obligation(s_guardian.ACROSS(), s_usdtArbitrum, 99e6);
+        o.chainId = SONIC;
+        bytes memory context = _acrossContext(99e6, uint32(block.timestamp + 2 hours));
+        vm.expectRevert(abi.encodeWithSelector(BridgeGuardian.UnsupportedDestination.selector, SONIC));
+        _accept(_token(address(s_usdt)), o, context);
+    }
+
+    /// With method zero the keeper picks the bridge: it can't pick Across for a chain Across doesn't
+    /// serve.
+    function test_Across_AnyMethod_NotAnAcrossDestination_Reverts() external {
+        Obligation memory o = _obligation(bytes32(0), s_usdcArbitrum, 99e6);
+        o.chainId = SONIC;
+        bytes memory context = _acrossContext(99e6, uint32(block.timestamp + 2 hours));
+        vm.expectRevert(abi.encodeWithSelector(BridgeGuardian.UnsupportedDestination.selector, SONIC));
+        _accept(_token(address(s_usdc)), o, context);
+    }
+
+    /// The local chain is never an Across destination.
+    function test_Across_LocalChain_Reverts() external {
+        Obligation memory o = _obligation(s_guardian.ACROSS(), s_usdtArbitrum, 99e6);
+        o.chainId = block.chainid;
+        bytes memory context = _acrossContext(99e6, uint32(block.timestamp + 2 hours));
+        vm.expectRevert(abi.encodeWithSelector(BridgeGuardian.UnsupportedDestination.selector, block.chainid));
+        _accept(_token(address(s_usdt)), o, context);
     }
 
     /// A deposit that expires at birth, or within the fill window, can't be filled.

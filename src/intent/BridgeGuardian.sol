@@ -70,6 +70,9 @@ contract BridgeGuardian is IIntentGuardian {
     IAcrossSpokePool public immutable spokePool;
 
     mapping(uint256 chainId => Domain destination) public cctpDestinations;
+    /// Chains with an Across SpokePool. Across refunds an unfilled deposit only through the destination's
+    /// SpokePool, so a deposit to any other chain could never be refunded.
+    mapping(uint256 chainId => bool) public acrossDestinations;
     uint256 private s_accepted;
 
     /// `payer` topped up the bridge call of `receipt` with `fee` of its input token.
@@ -95,7 +98,8 @@ contract BridgeGuardian is IIntentGuardian {
         ITokenMessengerV2 tokenMessenger_,
         address usdc_,
         CctpDestination[] memory destinations,
-        IAcrossSpokePool spokePool_
+        IAcrossSpokePool spokePool_,
+        uint256[] memory acrossDestinations_
     ) {
         tokenMessenger = tokenMessenger_;
         usdc = usdc_;
@@ -103,6 +107,9 @@ contract BridgeGuardian is IIntentGuardian {
         for (uint256 i; i < destinations.length; ++i) {
             CctpDestination memory d = destinations[i];
             cctpDestinations[d.chainId] = Domain({ domain: d.domain, usdc: d.usdc });
+        }
+        for (uint256 i; i < acrossDestinations_.length; ++i) {
+            acrossDestinations[acrossDestinations_[i]] = true;
         }
     }
 
@@ -240,10 +247,12 @@ contract BridgeGuardian is IIntentGuardian {
     }
 
     /// Across: a relayer delivers `outputAmount` of the committed asset on the destination; an
-    /// unfilled deposit is refunded to the depositor on this chain after `fillDeadline`. Any route
-    /// Across serves is accepted: the committed asset fixes the output token, and a route no relayer
-    /// fills expires into that refund. `minAmount` and `outputAmount` both count in the delivered
-    /// token's units, so no decimals are needed here; the template scales its floor.
+    /// unfilled deposit is refunded to the depositor on this chain after `fillDeadline`. That refund
+    /// goes through the destination's SpokePool, so the destination must be one of
+    /// `acrossDestinations`. Any token is accepted there: the committed asset fixes the output token,
+    /// and a token no relayer fills expires into the refund. `minAmount` and `outputAmount` both
+    /// count in the delivered token's units, so no decimals are needed here; the template scales its
+    /// floor.
     /// The deposit names no exclusive relayer: any relayer may fill it from the first block.
     /// A subsidy adds its fee to the deposit's input, paying the relayer on top of what was handed,
     /// so the output can equal the handed amount.
@@ -261,6 +270,9 @@ contract BridgeGuardian is IIntentGuardian {
     {
         if (address(spokePool) == address(0)) {
             revert UnsupportedMethod(ACROSS);
+        }
+        if (!acrossDestinations[obligation.chainId]) {
+            revert UnsupportedDestination(obligation.chainId);
         }
         // The depositor receives Across's own refunds. A refund to the intent address would arrive as
         // a fresh deposit and trigger the rule again.

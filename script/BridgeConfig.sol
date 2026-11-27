@@ -22,10 +22,11 @@ interface IAcrossChain {
     function chainId() external view returns (uint256);
 }
 
-/// BridgeGuardian's per-chain configuration: the CCTP V2 domain table and the Across spoke pool. The
-/// guardian has no admin, so this is fixed into each deployment: a new CCTP chain or bridge address
-/// means a new guardian, and new leaves naming it. Across needs no token or route list: the intent
-/// commits the delivered token and its minimum in that token's units.
+/// BridgeGuardian's per-chain configuration: the CCTP V2 domain table, the Across spoke pool and the
+/// Across destination chains. The guardian has no admin, so this is fixed into each deployment: a new
+/// CCTP or Across chain, or a new bridge address, means a new guardian, and new leaves naming it.
+/// Across needs no token or route list: the intent commits the delivered token and its minimum in
+/// that token's units.
 ///
 /// Addresses were checked on-chain before being written here (CCTP: the messenger's local domain
 /// and a non-zero burn limit for the listed USDC; Across: the spoke pool's chainId and the 12-argument
@@ -43,16 +44,25 @@ abstract contract BridgeConfig is IntentDeployment {
         address usdc;
         BridgeGuardian.CctpDestination[] destinations;
         address spokePool;
+        uint256[] acrossDestinations;
+    }
+
+    /// An Across chain: its chain id and its SpokePool.
+    struct AcrossChain {
+        uint256 chainId;
+        address spokePool;
     }
 
     /// This chain's guardian configuration. Both bridges are zero where neither runs here.
     function _guardianConfig() internal view returns (GuardianConfig memory config) {
         (config.tokenMessenger, config.usdc, config.destinations) = _cctp();
-        config.spokePool = _spokePool(_chainId());
+        (config.spokePool, config.acrossDestinations) = _across();
     }
 
     function _guardianCreationCode(GuardianConfig memory config) internal pure returns (bytes memory) {
-        bytes memory args = abi.encode(config.tokenMessenger, config.usdc, config.destinations, config.spokePool);
+        bytes memory args = abi.encode(
+            config.tokenMessenger, config.usdc, config.destinations, config.spokePool, config.acrossDestinations
+        );
         return abi.encodePacked(type(BridgeGuardian).creationCode, args);
     }
 
@@ -107,47 +117,53 @@ abstract contract BridgeConfig is IntentDeployment {
         c[16] = _d(ChainId.PLASMA, 33, 0x2d661C89D812261039AF9764eceaAee884f5F67F);
     }
 
-    /// Across SpokePool on this chain; zero when Across isn't here.
-    function _spokePool(uint256 chainId) internal pure returns (address spokePool) {
-        if (chainId == ChainId.ETHEREUM) {
-            spokePool = 0x5c7BCd6E7De5423a257D81B442095A1a6ced35C5;
-        } else if (chainId == ChainId.OPTIMISM) {
-            spokePool = 0x6f26Bf09B1C792e3228e5467807a900A503c0281;
-        } else if (chainId == ChainId.BINANCE) {
-            spokePool = 0x4e8E101924eDE233C13e2D8622DC8aED2872d505;
-        } else if (chainId == ChainId.UNICHAIN) {
-            spokePool = 0x09aea4b2242abC8bb4BB78D537A67a245A7bEC64;
-        } else if (chainId == ChainId.POLYGON) {
-            spokePool = 0x9295ee1d8C5b022Be115A2AD3c30C72E34e7F096;
-        } else if (chainId == ChainId.MONAD) {
-            spokePool = 0xd2ecb3afe598b746F8123CaE365a598DA831A449;
-        } else if (chainId == ChainId.WORLD) {
-            spokePool = 0x09aea4b2242abC8bb4BB78D537A67a245A7bEC64;
-        } else if (chainId == ChainId.HYPER) {
-            spokePool = 0x35E63eA3eb0fb7A3bc543C71FB66412e1F6B0E04;
-        } else if (chainId == ChainId.SONEIUM) {
-            spokePool = 0x3baD7AD0728f9917d1Bf08af5782dCbD516cDd96;
-        } else if (chainId == ChainId.TEMPO) {
-            spokePool = 0x2d4710F04Da90184255782d3715224A6C776955D;
-        } else if (chainId == ChainId.MEGAETH) {
-            spokePool = 0x3Db06DA8F0a24A525f314eeC954fC5c6a973d40E;
-        } else if (chainId == ChainId.ROBINHOOD) {
-            spokePool = 0xD29C85F15DF544bA632C9E25829fd29d767d7978;
-        } else if (chainId == ChainId.ARC) {
-            spokePool = 0x9b4A302A548c7e313c2b74C461db7b84d3074A84;
-        } else if (chainId == ChainId.BASE) {
-            spokePool = 0x09aea4b2242abC8bb4BB78D537A67a245A7bEC64;
-        } else if (chainId == ChainId.PLASMA) {
-            spokePool = 0x50039fAEfebef707cFD94D6d462fE6D10B39207a;
-        } else if (chainId == ChainId.ARBITRUM) {
-            spokePool = 0xe35e9842fceaCA96570B734083f4a58e8F7C5f2A;
-        } else if (chainId == ChainId.AVALANCHE) {
-            spokePool = 0xFE9D541c92E4e90437C7152A00244886dE37a658;
-        } else if (chainId == ChainId.INK) {
-            spokePool = 0xeF684C38F94F48775959ECf2012D7E864ffb9dd4;
-        } else if (chainId == ChainId.LINEA) {
-            spokePool = 0x7E63A5f1a8F0B4d0934B2f2327DAED3F6bb2ee75;
+    /// This chain's Across SpokePool (zero when Across isn't here), and every other Across chain as a
+    /// destination.
+    function _across() internal view returns (address spokePool, uint256[] memory destinations) {
+        AcrossChain[] memory all = _acrossChains();
+        uint256 chainId = _chainId();
+        uint256 local = type(uint256).max;
+        for (uint256 i; i < all.length; ++i) {
+            if (all[i].chainId == chainId) {
+                local = i;
+            }
         }
+        if (local == type(uint256).max) {
+            return (address(0), new uint256[](0));
+        }
+        spokePool = all[local].spokePool;
+        destinations = new uint256[](all.length - 1);
+        uint256 n;
+        for (uint256 i; i < all.length; ++i) {
+            if (i != local) {
+                destinations[n++] = all[i].chainId;
+            }
+        }
+    }
+
+    /// Across chains among Enso's chains: chain id and SpokePool. Each is an Across destination (the
+    /// Across API's available routes).
+    function _acrossChains() internal pure returns (AcrossChain[] memory c) {
+        c = new AcrossChain[](19);
+        c[0] = AcrossChain(ChainId.ETHEREUM, 0x5c7BCd6E7De5423a257D81B442095A1a6ced35C5);
+        c[1] = AcrossChain(ChainId.OPTIMISM, 0x6f26Bf09B1C792e3228e5467807a900A503c0281);
+        c[2] = AcrossChain(ChainId.BINANCE, 0x4e8E101924eDE233C13e2D8622DC8aED2872d505);
+        c[3] = AcrossChain(ChainId.UNICHAIN, 0x09aea4b2242abC8bb4BB78D537A67a245A7bEC64);
+        c[4] = AcrossChain(ChainId.POLYGON, 0x9295ee1d8C5b022Be115A2AD3c30C72E34e7F096);
+        c[5] = AcrossChain(ChainId.MONAD, 0xd2ecb3afe598b746F8123CaE365a598DA831A449);
+        c[6] = AcrossChain(ChainId.WORLD, 0x09aea4b2242abC8bb4BB78D537A67a245A7bEC64);
+        c[7] = AcrossChain(ChainId.HYPER, 0x35E63eA3eb0fb7A3bc543C71FB66412e1F6B0E04);
+        c[8] = AcrossChain(ChainId.SONEIUM, 0x3baD7AD0728f9917d1Bf08af5782dCbD516cDd96);
+        c[9] = AcrossChain(ChainId.TEMPO, 0x2d4710F04Da90184255782d3715224A6C776955D);
+        c[10] = AcrossChain(ChainId.MEGAETH, 0x3Db06DA8F0a24A525f314eeC954fC5c6a973d40E);
+        c[11] = AcrossChain(ChainId.ROBINHOOD, 0xD29C85F15DF544bA632C9E25829fd29d767d7978);
+        c[12] = AcrossChain(ChainId.ARC, 0x9b4A302A548c7e313c2b74C461db7b84d3074A84);
+        c[13] = AcrossChain(ChainId.BASE, 0x09aea4b2242abC8bb4BB78D537A67a245A7bEC64);
+        c[14] = AcrossChain(ChainId.PLASMA, 0x50039fAEfebef707cFD94D6d462fE6D10B39207a);
+        c[15] = AcrossChain(ChainId.ARBITRUM, 0xe35e9842fceaCA96570B734083f4a58e8F7C5f2A);
+        c[16] = AcrossChain(ChainId.AVALANCHE, 0xFE9D541c92E4e90437C7152A00244886dE37a658);
+        c[17] = AcrossChain(ChainId.INK, 0xeF684C38F94F48775959ECf2012D7E864ffb9dd4);
+        c[18] = AcrossChain(ChainId.LINEA, 0x7E63A5f1a8F0B4d0934B2f2327DAED3F6bb2ee75);
     }
 
     /// The guardian can't be reconfigured, so the local addresses are checked against the chain itself.
