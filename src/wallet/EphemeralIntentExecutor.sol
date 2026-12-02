@@ -1,20 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-only
 pragma solidity ^0.8.20;
 
-import { Token, TokenType } from "../interfaces/IEnsoRouter.sol";
+import { IEnsoRouter, Token, TokenType } from "../interfaces/IEnsoRouter.sol";
 import { Execution, IEphemeralFactory } from "../interfaces/IEphemeralFactory.sol";
 import { Asset, Codes, Constraints, Input, Intent, Refund } from "../interfaces/IIntent.sol";
 import { IntentEvaluator, Run } from "../libraries/IntentEvaluator.sol";
 import { IntentHash } from "../libraries/IntentHash.sol";
 import { IERC1155 } from "@openzeppelin/contracts/token/ERC1155/IERC1155.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import { IERC721 } from "@openzeppelin/contracts/token/ERC721/IERC721.sol";
 import { MerkleProof } from "@openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
 
 // Native leaves through the constructor's selfdestruct, and the caller's value through _returnValue.
 // forge-lint: disable-next-item(locked-ether)
 contract EphemeralIntentExecutor {
+    using SafeERC20 for IERC20;
+
     error InvalidProof();
+    error NoRouter();
 
     /// The entire lifecycle runs in the constructor: the contract never deposits runtime code, and
     /// a selfdestruct in the creating transaction deletes the account (EIP-6780), so the address
@@ -49,7 +53,7 @@ contract EphemeralIntentExecutor {
         // forge-lint: disable-next-item(block-timestamp)
         if (owned) {
             if (local && e.routes.length > 0 && e.routes[0].length > 0) {
-                IntentEvaluator.ownerRoute(intent, e.router, e.routes[0]);
+                _ownerRoute(intent, e.router, e.routes[0]);
             } else {
                 _refund(intent, e.sweep, caller, beneficiary, false);
             }
@@ -158,6 +162,81 @@ contract EphemeralIntentExecutor {
             }
         }
         return false;
+    }
+
+    /// The owner's route: every rule input at its live balance through the router, with the owner's
+    /// bytes, unvalidated. The owner's own transaction; their call value is theirs and stays here.
+    /// Each input is approved for exactly its balance and revoked after the call.
+    // The loops run over the committed inputs, and any revert fails only the owner's own transaction.
+    // forge-lint: disable-next-item(calls-loop)
+    function _ownerRoute(Intent memory intent, address keeperRouter, bytes memory data) private {
+        Constraints memory c = intent.constraints;
+        address router = c.router != address(0) ? c.router : keeperRouter;
+        if (router == address(0)) {
+            revert NoRouter();
+        }
+        Token[] memory tokens = new Token[](c.assets.length);
+        uint256 count = 0;
+        uint256 value = 0;
+        uint256 seen = 0;
+        for (uint256 r; r < c.rules.length; ++r) {
+            Input[] memory inputs = c.rules[r].inputs;
+            for (uint256 j; j < inputs.length; ++j) {
+                uint16 index = inputs[j].asset;
+                if (seen & (uint256(1) << index) != 0) {
+                    continue;
+                }
+                seen |= uint256(1) << index;
+                Asset memory a = c.assets[index];
+                uint8 kind = a.kind;
+                if (kind == Codes.NATIVE) {
+                    value = address(this).balance;
+                    if (value > 0) {
+                        tokens[count++] = Token({ tokenType: TokenType.Native, data: abi.encode(value) });
+                    }
+                } else if (kind == Codes.ERC721) {
+                    if (IERC721(a.token).ownerOf(a.id) == address(this)) {
+                        IERC721(a.token).approve(router, a.id);
+                        tokens[count++] = Token({ tokenType: TokenType.ERC721, data: abi.encode(a.token, a.id) });
+                    }
+                } else if (kind == Codes.ERC1155) {
+                    uint256 held = IERC1155(a.token).balanceOf(address(this), a.id);
+                    if (held > 0) {
+                        IERC1155(a.token).setApprovalForAll(router, true);
+                        tokens[count++] = Token({ tokenType: TokenType.ERC1155, data: abi.encode(a.token, a.id, held) });
+                    }
+                } else {
+                    uint256 held = IERC20(a.token).balanceOf(address(this));
+                    if (held > 0) {
+                        IERC20(a.token).forceApprove(router, held);
+                        tokens[count++] = Token({ tokenType: TokenType.ERC20, data: abi.encode(a.token, held) });
+                    }
+                }
+            }
+        }
+        assembly ("memory-safe") {
+            mstore(tokens, count)
+        }
+        // The owner's own native, through the committed router or the one the owner names.
+        // forge-lint: disable-next-line(unused-return, arbitrary-send-eth)
+        IEnsoRouter(router).routeMulti{ value: value }(tokens, data);
+        // Approvals live in the token and outlive the account, so none may remain. An ERC721 that
+        // has moved can't be revoked and needs no revoke.
+        for (uint256 i; i < count; ++i) {
+            Token memory t = tokens[i];
+            if (t.tokenType == TokenType.ERC20) {
+                (address token,) = abi.decode(t.data, (address, uint256));
+                IERC20(token).forceApprove(router, 0);
+            } else if (t.tokenType == TokenType.ERC721) {
+                (address token, uint256 id) = abi.decode(t.data, (address, uint256));
+                if (IERC721(token).ownerOf(id) == address(this)) {
+                    IERC721(token).approve(address(0), id);
+                }
+            } else if (t.tokenType == TokenType.ERC1155) {
+                (address token,,) = abi.decode(t.data, (address, uint256, uint256));
+                IERC1155(token).setApprovalForAll(router, false);
+            }
+        }
     }
 
     /// Best-effort return of the caller's call value: on failure it stays and rides the selfdestruct

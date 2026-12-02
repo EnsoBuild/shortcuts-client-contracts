@@ -194,7 +194,8 @@ contract EphemeralIntentExecutor_Handoff_Test is EphemeralIntentExecutor_Unit_Co
             input: 1,
             asset: 2,
             minAmount: 2,
-            deadline: 5
+            deadline: 5,
+            mode: Codes.HANDOFF_OUTPUT
         });
         c.predicates = new Predicate[](2);
         c.predicates[0] = _pred(Codes.CMP_ACCEPTED, 0, 0);
@@ -272,7 +273,8 @@ contract EphemeralIntentExecutor_Handoff_Test is EphemeralIntentExecutor_Unit_Co
             input: 1,
             asset: 2,
             minAmount: 0,
-            deadline: 3
+            deadline: 3,
+            mode: Codes.HANDOFF_OUTPUT
         });
         c.predicates = new Predicate[](floor > 0 ? 2 : 1);
         c.predicates[0] = _pred(Codes.CMP_ACCEPTED, 0, 0);

@@ -221,7 +221,8 @@ abstract contract IntentFixtures is Test {
             input: 0,
             asset: 1,
             minAmount: 2,
-            deadline: 5
+            deadline: 5,
+            mode: Codes.HANDOFF_OUTPUT
         });
         c.predicates = new Predicate[](1);
         c.predicates[0] = _pred(Codes.CMP_ACCEPTED, 0, 0);

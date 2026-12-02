@@ -33,7 +33,7 @@ library IntentHash {
         "Term[] terms,Handoff[] handoffs,Consume[] consumes,Predicate[] predicates,Rule[] rules)";
     string internal constant FEE = "Fee(uint16 asset,uint16 amount)";
     string internal constant HANDOFF = "Handoff(uint16 source,uint256 chainId,bytes32 method,address recipient,"
-        "address refund,uint16 input,uint16 asset,uint16 minAmount,uint16 deadline)";
+        "address refund,uint16 input,uint16 asset,uint16 minAmount,uint16 deadline,uint8 mode)";
     string internal constant INPUT = "Input(uint16 asset,uint256 minimum,uint16 price)";
     string internal constant INTENT = "Intent(uint16 version,uint256 chainId,uint256 nonce,uint64 start,"
         "uint64 deadline,address owner,address keeper,uint64 exclusive,Constraints constraints)";
@@ -237,7 +237,8 @@ library IntentHash {
                     h.input,
                     h.asset,
                     h.minAmount,
-                    h.deadline
+                    h.deadline,
+                    h.mode
                 )
             );
         }

@@ -317,7 +317,7 @@ library IntentEvaluator {
             if (h.input >= c.assets.length || h.asset >= c.assets.length) {
                 return MALFORMED;
             }
-            if (h.minAmount >= c.terms.length || h.deadline >= c.terms.length) {
+            if (h.minAmount >= c.terms.length || h.deadline >= c.terms.length || h.mode > Codes.HANDOFF_BALANCE) {
                 return MALFORMED;
             }
             // Handoff terms are needed before accept runs: pre-state only.
@@ -340,16 +340,15 @@ library IntentEvaluator {
         uint256 covered = 0;
         uint256 handed = 0;
         uint256 measured = 0;
+        // Routed rules: 256 for each keeper route, 1 for each committed one.
         uint256 routed = 0;
-        bool keeper = false;
         for (uint256 r; r < c.rules.length; ++r) {
             Rule memory rule = c.rules[r];
             if (rule.consume > Codes.DRAIN) {
                 return MALFORMED;
             }
             if (rule.routing != Codes.ROUTE_NONE) {
-                ++routed;
-                keeper = keeper || rule.routing == Codes.ROUTE_KEEPER;
+                routed += rule.routing == Codes.ROUTE_KEEPER ? 256 : 1;
             }
             uint8 status = _checkInputs(c, rule);
             if (status != OK) {
@@ -455,7 +454,7 @@ library IntentEvaluator {
         }
         // Outcomes are measured once, after every route. Under ALL matching another route could
         // deliver what a keeper rule's floor measures, and the keeper's route keep that rule's input.
-        if (c.matching == Codes.MATCH_ALL && keeper && routed > 1) {
+        if (c.matching == Codes.MATCH_ALL && routed > 256) {
             return MALFORMED;
         }
         return OK;
@@ -472,16 +471,14 @@ library IntentEvaluator {
             Predicate memory p = c.predicates[rule.then[j]];
             uint256 bit = uint256(1) << p.group;
             seen |= bit;
-            if (_candidate(p, post)) {
+            if (
+                (p.cmp == Codes.CMP_GTE || p.cmp == Codes.CMP_GT || p.cmp == Codes.CMP_EQ) && post[p.lhs] != 0
+                    && post[p.rhs] == 0
+            ) {
                 bounded |= bit;
             }
         }
         return seen != 0 && seen == bounded;
-    }
-
-    function _candidate(Predicate memory p, uint256[] memory post) private pure returns (bool) {
-        return (p.cmp == Codes.CMP_GTE || p.cmp == Codes.CMP_GT || p.cmp == Codes.CMP_EQ) && post[p.lhs] != 0
-            && post[p.rhs] == 0;
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -567,49 +564,6 @@ library IntentEvaluator {
         return true;
     }
 
-    /// @notice The owner's route: every rule input of this chain at its live balance through the
-    ///         router, unvalidated. The owner's own transaction; ephemeral executors only.
-    function ownerRoute(Intent memory intent, address keeperRouter, bytes memory data) public {
-        Constraints memory c = intent.constraints;
-        address router = c.router != address(0) ? c.router : keeperRouter;
-        if (router == address(0)) {
-            revert NoRouter();
-        }
-        Token[] memory tokens = new Token[](c.assets.length);
-        uint256 count = 0;
-        uint256 value = 0;
-        uint256 seen = 0;
-        for (uint256 r; r < c.rules.length; ++r) {
-            Input[] memory inputs = c.rules[r].inputs;
-            for (uint256 j; j < inputs.length; ++j) {
-                uint16 asset = inputs[j].asset;
-                if (seen & (uint256(1) << asset) != 0) {
-                    continue;
-                }
-                seen |= uint256(1) << asset;
-                Asset memory a = c.assets[asset];
-                uint256 amount = _balanceOf(a, address(this));
-                if (amount == 0) {
-                    continue;
-                }
-                tokens[count++] = _token(a, amount);
-                if (a.kind == Codes.NATIVE) {
-                    value = amount;
-                } else {
-                    _grant(a, router, amount);
-                }
-            }
-        }
-        assembly ("memory-safe") {
-            mstore(tokens, count)
-        }
-        // forge-lint: disable-next-line(unused-return)
-        IEnsoRouter(router).routeMulti{ value: value }(tokens, data);
-        for (uint256 i; i < count; ++i) {
-            _revokeToken(tokens[i], router);
-        }
-    }
-
     function _state(Constraints memory c) private pure returns (State memory s) {
         uint256 n = c.assets.length;
         uint256 terms = c.terms.length;
@@ -666,11 +620,11 @@ library IntentEvaluator {
                 s.deltaPre[i] = _balanceOf(c.assets[t.a], _account(c, run, t.b));
             }
         }
-        if (c.frame == Codes.FRAME_STRICT) {
-            for (uint256 i; i < c.assets.length; ++i) {
-                if (_local(c.assets[i])) {
-                    s.framePre[i] = _balanceOf(c.assets[i], run.holder);
-                }
+        // Read under either frame: an OUTPUT handoff after a route leaves what was held and not
+        // consumed.
+        for (uint256 i; i < c.assets.length; ++i) {
+            if (_local(c.assets[i])) {
+                s.framePre[i] = _balanceOf(c.assets[i], run.holder);
             }
         }
     }
@@ -937,15 +891,22 @@ library IntentEvaluator {
             revert WrongLevel(index);
         }
         Asset memory input = c.assets[h.input];
-        // A handoff-only rule hands over exactly what it consumes; after a route, the handoff takes
-        // whatever the route left in the handed asset.
+        // OUTPUT hands over what the rule moved: what a rule without a route consumes, less its fee;
+        // after a route, what the route left, which is the executing contract's balance less what
+        // an intent address held before that no active rule consumes (that stays). The router
+        // holds no one's funds, so its whole balance is the route's output. BALANCE hands over
+        // the executing contract's whole balance of the asset. (A rule without inputs that pays
+        // its fee in the handed asset makes the OUTPUT subtraction underflow and revert.)
         (bool direct, uint256 amount) = _directAmount(c, run, s, h.input, r);
-        if (direct) {
-            if (run.pull && amount > 0) {
-                _pull(input, run.holder, amount);
-            }
-        } else {
+        if (direct && run.pull && amount > 0) {
+            _pull(input, run.holder, amount);
+        }
+        if (!direct || h.mode == Codes.HANDOFF_BALANCE) {
             amount = _balanceOf(input, address(this));
+            if (h.mode == Codes.HANDOFF_OUTPUT && !run.pull) {
+                // What the rules consume never exceeds what was held, and nothing takes the rest.
+                amount -= s.framePre[h.input] - s.consumed[h.input];
+            }
         }
         Obligation memory obligation = Obligation({
             chainId: h.chainId,
@@ -1090,6 +1051,16 @@ library IntentEvaluator {
             // A fee in an input asset is already inside what the rule consumes.
             if (s.feeAsset[r] != Codes.NONE && rule.inputs.length == 0) {
                 permitted[s.feeAsset[r]] += s.fees[r];
+            }
+            // A BALANCE handoff at an intent address may take all of its asset: a listed change.
+            if (!run.pull) {
+                for (uint256 j; j < rule.then.length; ++j) {
+                    Predicate memory p = c.predicates[rule.then[j]];
+                    if (p.cmp == Codes.CMP_ACCEPTED && c.handoffs[p.lhs].mode == Codes.HANDOFF_BALANCE) {
+                        uint16 asset = c.handoffs[p.lhs].input;
+                        permitted[asset] = s.framePre[asset];
+                    }
+                }
             }
         }
         for (uint256 i; i < c.assets.length; ++i) {
@@ -1403,14 +1374,6 @@ library IntentEvaluator {
         } else {
             IERC20(a.token).safeTransferFrom(from, address(this), amount);
         }
-    }
-
-    function _grant(Asset memory a, address spender, uint256 amount) private {
-        _grantToken(_token(a, amount), spender, _noTracking());
-    }
-
-    function _noTracking() private pure returns (State memory s) {
-        s.grantedToken = new address[](0);
     }
 
     function _grantToken(Token memory token, address spender, State memory s) private {

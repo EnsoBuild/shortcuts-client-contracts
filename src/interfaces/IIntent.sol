@@ -141,6 +141,7 @@ struct Handoff {
     uint16 asset; // delivered asset, on `chainId` (the SDK lints it; check doesn't)
     uint16 minAmount; // term index
     uint16 deadline; // term index
+    uint8 mode; // Codes.HANDOFF_OUTPUT | HANDOFF_BALANCE: how much of `input` is handed over
 }
 
 struct Source {
@@ -219,6 +220,10 @@ library Codes {
     // Rule.consume
     uint8 internal constant EXACT = 0;
     uint8 internal constant DRAIN = 1;
+
+    // Handoff.mode
+    uint8 internal constant HANDOFF_OUTPUT = 0; // what the rule moved: consumed less fee, or the route's output
+    uint8 internal constant HANDOFF_BALANCE = 1; // the executing contract's whole balance of the asset
 
     // Rule.routing
     uint8 internal constant ROUTE_NONE = 0; // no route: inputs go only to fees and handoffs; keeper bytes ignored

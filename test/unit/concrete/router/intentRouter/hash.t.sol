@@ -31,10 +31,10 @@ import { Test } from "forge-std/Test.sol";
 /// an ephemeral tree commits to, for the same struct.
 contract IntentRouter_Hash_Unit_Concrete_Test is Test {
     address internal constant ROUTER = 0x7777777777777777777777777777777777777777;
-    bytes32 internal constant STRUCT_HASH = 0x6192f031d39f70a98eed0d2f8b103e79dbceff4b7554850af774388d8bf44670;
-    bytes32 internal constant DIGEST = 0x923aadfbf214b69d1df5c2fc971fb55a576a17e314dde2cb03eecd2edca64d3d;
+    bytes32 internal constant STRUCT_HASH = 0x3308ff02509a20b26919b869e20bb75607c2ed855ea15f655cea38696cbbee59;
+    bytes32 internal constant DIGEST = 0x72966ac270181bd876ae9155c49d9b3dafb00bba45de5c81247587d0b5c022f0;
     /// keccak256(keccak256(abi.encode(intent))), from viem's encodeAbiParameters.
-    bytes32 internal constant LEAF = 0x04b1b843a14fc84c333c9f9b418bc31d7f233213b38b0e33045b223de7dac7c9;
+    bytes32 internal constant LEAF = 0x6323ffb23a6aa2a4b7a56c90078e19f86259dab930d1f7624b1af6fb30c12b86;
 
     function test_WhenHashedAgainstTheReferenceEncoder() external {
         vm.chainId(31_337);
@@ -96,7 +96,8 @@ contract IntentRouter_Hash_Unit_Concrete_Test is Test {
             input: 0,
             asset: 1,
             minAmount: 2,
-            deadline: 1
+            deadline: 1,
+            mode: 1
         });
         c.consumes = new Consume[](1);
         c.consumes[0] = Consume({ source: 0, key: bytes32("buy"), amount: 1, cap: 150 ether, period: 86_400 });

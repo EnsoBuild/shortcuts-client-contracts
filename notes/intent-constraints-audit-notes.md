@@ -324,12 +324,20 @@ A `CMP_ACCEPTED` predicate on an active rule hands an asset to a guardian. The
 guardian is `sources[h.source].target`, and its live `level()` must equal the
 level committed in the source's config, or the call reverts `WrongLevel`.
 
-**Amount handed over:**
+**Amount handed over.** The handoff's `mode` says how much, whatever the frame:
 
-- On a rule that runs no route, when the asset is one of its present inputs:
-  what the rule consumes, less its fee in that asset.
-- Otherwise: the executing contract's whole balance of the asset, which is
-  whatever the route left.
+- `HANDOFF_OUTPUT` (0), what the rule moved:
+  - on a rule that runs no route, when the asset is one of its present inputs:
+    what the rule consumes, less its fee in that asset;
+  - otherwise, what the route left: the executing contract's balance of the
+    asset, less what an intent address held before the execution that no active
+    rule consumes. That balance stays at the address. The router holds no one's
+    funds, so on the router path its whole balance counts as the route's output.
+    A rule without inputs that pays its fee in the handed asset makes the
+    subtraction underflow and revert.
+- `HANDOFF_BALANCE` (1): the executing contract's whole balance of the asset,
+  which can include dust or other deposits of it, in the same bridge call.
+- Any other value gives `MALFORMED`.
 
 **Obligation.** It is built entirely from committed data:
 
@@ -381,7 +389,9 @@ before evaluating, and any revert undoes the write.
 With `FRAME_STRICT`, after execution:
 
 - No named asset on this chain may have dropped at the holder by more than the
-  active rules consume, plus the fees of rules without inputs.
+  active rules consume, plus the fees of rules without inputs. At an intent
+  address, a `HANDOFF_BALANCE` handoff's asset may drop to zero: the handoff
+  lists that change.
 - No ERC20 approval granted during the run may remain.
 
 Some limits apply:
@@ -488,7 +498,7 @@ caller.
 | Caller | Condition                                                                                              | Action                                                                                                                                                                              |
 | ------ | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | any    | proof invalid, or a leaf for another chain, or the default leaf (`chainId 0`) for anyone but the owner | revert `InvalidProof`                                                                                                                                                               |
-| owner  | this chain's leaf and non-empty `routes[0]`                                                            | `ownerRoute`: liveness, the owner's own transaction                                                                                                                                 |
+| owner  | this chain's leaf and non-empty `routes[0]`                                                            | `_ownerRoute` (the executor's own): liveness, the owner's own transaction                                                                                                           |
 | owner  | otherwise (including the default leaf)                                                                 | `_refund`, no fee                                                                                                                                                                   |
 | other  | no rules, or past `deadline`                                                                           | `_returnValue`, then `_refund`, fee to the caller                                                                                                                                   |
 | other  | otherwise                                                                                              | `evaluate`; on a non-OK status `_returnValue`, then `_refund` (fee to the caller except on `UNBOUNDED`); on OK, sweep each caller-listed asset that isn't a rule input to the owner |
@@ -732,10 +742,12 @@ anything is funded.
   Owner routes are unvalidated.
 - **`ROUTE_NONE` ignores keeper bytes.** Such rules move funds only to fees and
   committed handoffs.
-- **A handoff after a route takes the whole balance** of the handed asset at the
-  executing contract. That can include any part of an `EXACT` input not
-  consumed, or other deposits of that asset. The recipient is committed. Under
-  `FRAME_STRICT`, a named asset dropping beyond what is permitted reverts.
+- **The template chooses how much a handoff takes** (§3.8): what the rule moved
+  (`HANDOFF_OUTPUT`) or the whole balance (`HANDOFF_BALANCE`). The frame never
+  decides it, and the keeper never does. Under `HANDOFF_OUTPUT` a balance of the
+  handed asset that no active rule consumes stays at an intent address, for its
+  own rule, a refund, or the deadline. The router's whole balance counts as its
+  route's output, since the router holds no one's funds.
 - **The keeper's messaging-fee value never reaches the owner.** It is either
   forwarded to guardians in full or returned to the caller (§3.12).
 - **Every term an active rule references must be computable before execution**
@@ -913,7 +925,11 @@ Unit tests:
   keeper swap then runs through the guardian to Across: the whole route output
   is deposited, a route that keeps the output and hands one unit reverts on the
   swap floor though its declared output meets the guardian's, and the handoff
-  alone is no bound (`CUSTODIAL`).
+  alone is no bound (`CUSTODIAL`). With the handed asset already at the address,
+  an `OUTPUT` handoff takes only the route's output and the rest stays, under
+  either frame; a direct rule for that asset, listed first, hands its own; a
+  `BALANCE` handoff takes the held asset too, under either frame; and an unknown
+  mode is `MALFORMED`.
 
 Forge runs each top-level test call as its own transaction here, so transient
 storage doesn't persist between calls in a test. The lock test runs its sequence

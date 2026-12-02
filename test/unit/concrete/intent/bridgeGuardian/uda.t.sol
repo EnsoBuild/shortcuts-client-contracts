@@ -104,7 +104,8 @@ contract BridgeGuardian_Uda_Test is EphemeralIntentExecutor_Unit_Concrete_Test {
             input: 0,
             asset: 2,
             minAmount: 3,
-            deadline: 9
+            deadline: 9,
+            mode: Codes.HANDOFF_OUTPUT
         });
         c.handoffs[1] = Handoff({
             source: 0,
@@ -115,7 +116,8 @@ contract BridgeGuardian_Uda_Test is EphemeralIntentExecutor_Unit_Concrete_Test {
             input: 1,
             asset: 3,
             minAmount: 6,
-            deadline: 11
+            deadline: 11,
+            mode: Codes.HANDOFF_OUTPUT
         });
         c.predicates = new Predicate[](2);
         c.predicates[0] = _pred(Codes.CMP_ACCEPTED, 0, 0);
@@ -349,7 +351,8 @@ contract BridgeGuardian_Uda_Test is EphemeralIntentExecutor_Unit_Concrete_Test {
             input: 1,
             asset: 2,
             minAmount: 1,
-            deadline: 5
+            deadline: 5,
+            mode: Codes.HANDOFF_OUTPUT
         });
         c.predicates = new Predicate[](2);
         c.predicates[0] = _pred(Codes.CMP_ACCEPTED, 0, 0);
@@ -393,6 +396,112 @@ contract BridgeGuardian_Uda_Test is EphemeralIntentExecutor_Unit_Concrete_Test {
 
         vm.expectRevert(abi.encodeWithSelector(IntentEvaluator.PredicateFailed.selector, uint16(0)));
         _run(s_keeper, root, _acrossOnly(intent, 99.7e6));
+    }
+
+    /// USDT already at the address when the keeper swaps: no rule consumes it, so under the strict
+    /// frame the handoff takes only what the route left, and the USDT stays.
+    function test_KeeperSwap_HandedAssetAlreadyHeld_Stays() external {
+        Intent memory intent = _swapThenAcross();
+        bytes32 root = _root(intent);
+        address at = _fund(root, DEPOSIT);
+        s_usdt.mint(at, 5e6);
+        s_usdt.mint(address(s_router), DEPOSIT);
+        s_router.addOut(address(s_usdt), 99.8e6, at);
+
+        _run(s_keeper, root, _acrossOnly(intent, 99.7e6));
+        assertEq(s_spokePool.last().inputAmount, 99.8e6, "the route's output only");
+        assertEq(s_usdt.balanceOf(at), 5e6, "the held USDT stays");
+    }
+
+    /// The same USDT bridged by its own rule, listed first: each handoff takes its own.
+    function test_KeeperSwap_BesideADirectRule_EachHandsItsOwn() external {
+        Intent memory intent = _swapThenAcross();
+        Constraints memory c = intent.constraints;
+        Handoff[] memory handoffs = new Handoff[](2);
+        handoffs[0] = c.handoffs[0];
+        handoffs[0].minAmount = 6; // CONSUMED(USDT)
+        handoffs[1] = c.handoffs[0];
+        c.handoffs = handoffs;
+        Term[] memory terms = new Term[](7);
+        for (uint256 i; i < 6; ++i) {
+            terms[i] = c.terms[i];
+        }
+        terms[6] = _term(Codes.OP_CONSUMED, 1, 0, 0);
+        c.terms = terms;
+        Predicate[] memory predicates = new Predicate[](3);
+        predicates[0] = _pred(Codes.CMP_ACCEPTED, 0, 0);
+        predicates[1] = _pred(Codes.CMP_GTE, 2, 1);
+        predicates[2] = _pred(Codes.CMP_ACCEPTED, 1, 0);
+        c.predicates = predicates;
+        Rule[] memory rules = new Rule[](2);
+        rules[0] = _rule(_input(1, 1), _one(0), NONE, NONE, Codes.DRAIN);
+        rules[0].routing = Codes.ROUTE_NONE;
+        rules[1] = _rule(_input(0, DEPOSIT), _two(2, 1), NONE, NONE, Codes.DRAIN);
+        c.rules = rules;
+        assertEq(IntentEvaluator.check(intent), IntentEvaluator.OK, "check");
+
+        bytes32 root = _root(intent);
+        address at = _fund(root, DEPOSIT);
+        s_usdt.mint(at, 5e6);
+        s_usdt.mint(address(s_router), DEPOSIT);
+        s_router.addOut(address(s_usdt), 99.8e6, at);
+
+        Execution memory e = _acrossOnly(intent, 99.7e6);
+        bytes[] memory contexts = new bytes[](2);
+        BridgeGuardian.Subsidy memory none;
+        contexts[0] =
+            abi.encode(uint256(0), keccak256("across"), abi.encode(5e6, uint32(block.timestamp + 2 hours), none));
+        contexts[1] = e.contexts[0];
+        e.contexts = contexts;
+        e.routes = new bytes[](2); // the keeper's bytes for rule 1, the swap
+        e.routes[1] = hex"c0ffee";
+        _run(s_keeper, root, e);
+        assertEq(s_spokePool.deposits(), 2, "two deposits");
+        assertEq(s_spokePool.last().inputAmount, 99.8e6, "the swap's output, second");
+        assertEq(s_usdt.balanceOf(at), 0, "drained");
+    }
+
+    /// OUTPUT doesn't depend on the frame: without the final check the held USDT still stays.
+    function test_KeeperSwap_NoFrame_StillHandsTheOutput() external {
+        Intent memory intent = _swapThenAcross();
+        intent.constraints.frame = Codes.FRAME_NONE;
+        bytes32 root = _root(intent);
+        address at = _fund(root, DEPOSIT);
+        s_usdt.mint(at, 5e6);
+        s_usdt.mint(address(s_router), DEPOSIT);
+        s_router.addOut(address(s_usdt), 99.8e6, at);
+
+        _run(s_keeper, root, _acrossOnly(intent, 99.7e6));
+        assertEq(s_spokePool.last().inputAmount, 99.8e6, "the route's output only");
+        assertEq(s_usdt.balanceOf(at), 5e6, "the held USDT stays");
+    }
+
+    /// BALANCE hands over the whole balance, held USDT included, in one deposit; under the strict
+    /// frame too, since the handoff lists that change.
+    function test_KeeperSwap_Balance_HandsTheHeldAssetToo() external {
+        for (uint8 frame; frame <= Codes.FRAME_STRICT; ++frame) {
+            Intent memory intent = _swapThenAcross();
+            intent.constraints.frame = frame;
+            intent.constraints.handoffs[0].mode = Codes.HANDOFF_BALANCE;
+            intent.nonce = frame; // a fresh address per frame
+            bytes32 root = _root(intent);
+            address at = _fund(root, DEPOSIT);
+            s_usdt.mint(at, 5e6);
+            s_usdt.mint(address(s_router), DEPOSIT);
+            s_router.clearOuts();
+            s_router.addOut(address(s_usdt), 99.8e6, at);
+
+            _run(s_keeper, root, _acrossOnly(intent, 99.7e6));
+            assertEq(s_spokePool.last().inputAmount, 104.8e6, "the held USDT too");
+            assertEq(s_usdt.balanceOf(at), 0, "drained");
+        }
+    }
+
+    /// An unknown mode is malformed.
+    function test_HandoffMode_Unknown_IsMalformed() external view {
+        Intent memory intent = _swapThenAcross();
+        intent.constraints.handoffs[0].mode = 2;
+        assertEq(IntentEvaluator.check(intent), IntentEvaluator.MALFORMED, "status");
     }
 
     /// Without the floor, the handoff alone bounds nothing a keeper route left: the leaf is refused.
