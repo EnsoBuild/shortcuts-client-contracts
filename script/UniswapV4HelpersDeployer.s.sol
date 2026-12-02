@@ -3,14 +3,45 @@ pragma solidity ^0.8.28;
 
 import { UniswapV4Helpers } from "../src/helpers/UniswapV4Helpers.sol";
 import { ChainId } from "../src/libraries/DataTypes.sol";
+import { IPositionManager } from "@uniswap/v4-periphery/src/interfaces/IPositionManager.sol";
 import { Script } from "forge-std/Script.sol";
 
 contract UniswapV4HelpersDeployer is Script {
+    /// A helper reads prices from one PoolManager and encodes for one PositionManager, so it is
+    /// deployed per V4 deployment. Without overrides that is the chain's official Uniswap one; a fork
+    /// on its own PoolManager (ElysPump's on Elysium) is named by POOL_MANAGER and POSITION_MANAGER.
     function run() public returns (UniswapV4Helpers uniswapV4Helpers, address poolManager, address positionManager) {
+        return deploy(vm.envOr("POOL_MANAGER", address(0)), vm.envOr("POSITION_MANAGER", address(0)));
+    }
+
+    /// `poolManager` and `positionManager` both zero: the chain's official deployment.
+    function deploy(
+        address poolManager,
+        address positionManager
+    )
+        public
+        returns (UniswapV4Helpers uniswapV4Helpers, address, address)
+    {
+        if ((poolManager == address(0)) != (positionManager == address(0))) {
+            revert("Set both POOL_MANAGER and POSITION_MANAGER, or neither");
+        }
+        if (poolManager == address(0)) {
+            (poolManager, positionManager) = official(block.chainid);
+        }
+        // A PositionManager settles through the PoolManager it was built with: another pairing would
+        // read one deployment's prices and mint in another.
+        if (address(IPositionManager(positionManager).poolManager()) != poolManager) {
+            revert("PositionManager is bound to another PoolManager");
+        }
+
         vm.startBroadcast();
+        uniswapV4Helpers = new UniswapV4Helpers{ salt: "UniswapV4Helpers" }(poolManager, positionManager);
+        vm.stopBroadcast();
+        return (uniswapV4Helpers, poolManager, positionManager);
+    }
 
-        uint256 chainId = block.chainid;
-
+    /// The chain's official Uniswap V4 deployment.
+    function official(uint256 chainId) public pure returns (address poolManager, address positionManager) {
         if (chainId == ChainId.ETHEREUM) {
             poolManager = 0x000000000004444c5dc75cB358380D2e3dE08A90;
             positionManager = 0xbD216513d74C8cf14cf4747E6AaA6420FF64ee9e;
@@ -56,12 +87,11 @@ contract UniswapV4HelpersDeployer is Script {
         } else if (chainId == ChainId.INK) {
             poolManager = 0x360E68faCcca8cA495c1B759Fd9EEe466db9FB32;
             positionManager = 0x1b35d13a2E2528f192637F14B05f0Dc0e7dEB566;
+        } else if (chainId == ChainId.ELYSIUM) {
+            poolManager = 0xE2e105d3F7209A9DA11f83cCf3E7398a753823F1;
+            positionManager = 0x1d1C51b9d07fD27d36412A2b66CC23D19Eb3E518;
         } else {
             revert("No pool manager");
         }
-
-        uniswapV4Helpers = new UniswapV4Helpers{ salt: "UniswapV4Helpers" }(poolManager, positionManager);
-
-        vm.stopBroadcast();
     }
 }
