@@ -7,27 +7,21 @@ import { IPositionManager } from "@uniswap/v4-periphery/src/interfaces/IPosition
 import { Script } from "forge-std/Script.sol";
 
 contract UniswapV4HelpersDeployer is Script {
+    bytes32 private constant UNISWAP = keccak256("uniswap");
+    bytes32 private constant ELYSPUMP = keccak256("elyspump");
+
     /// A helper reads prices from one PoolManager and encodes for one PositionManager, so it is
-    /// deployed per V4 deployment. Without overrides that is the chain's official Uniswap one; a fork
-    /// on its own PoolManager (ElysPump's on Elysium) is named by POOL_MANAGER and POSITION_MANAGER.
+    /// deployed per V4 deployment. PROTOCOL picks it where a chain has several (default: uniswap,
+    /// the chain's official one), e.g. `PROTOCOL=elyspump` for ElysPump's own on Elysium.
     function run() public returns (UniswapV4Helpers uniswapV4Helpers, address poolManager, address positionManager) {
-        return deploy(vm.envOr("POOL_MANAGER", address(0)), vm.envOr("POSITION_MANAGER", address(0)));
+        return deploy(vm.envOr("PROTOCOL", string("uniswap")));
     }
 
-    /// `poolManager` and `positionManager` both zero: the chain's official deployment.
-    function deploy(
-        address poolManager,
-        address positionManager
-    )
+    function deploy(string memory protocol)
         public
-        returns (UniswapV4Helpers uniswapV4Helpers, address, address)
+        returns (UniswapV4Helpers uniswapV4Helpers, address poolManager, address positionManager)
     {
-        if ((poolManager == address(0)) != (positionManager == address(0))) {
-            revert("Set both POOL_MANAGER and POSITION_MANAGER, or neither");
-        }
-        if (poolManager == address(0)) {
-            (poolManager, positionManager) = official(block.chainid);
-        }
+        (poolManager, positionManager) = managers(block.chainid, protocol);
         // A PositionManager settles through the PoolManager it was built with: another pairing would
         // read one deployment's prices and mint in another.
         if (address(IPositionManager(positionManager).poolManager()) != poolManager) {
@@ -37,7 +31,25 @@ contract UniswapV4HelpersDeployer is Script {
         vm.startBroadcast();
         uniswapV4Helpers = new UniswapV4Helpers{ salt: "UniswapV4Helpers" }(poolManager, positionManager);
         vm.stopBroadcast();
-        return (uniswapV4Helpers, poolManager, positionManager);
+    }
+
+    /// The V4 deployment of `protocol` on `chainId`. Forks on their own PoolManager are listed here.
+    function managers(
+        uint256 chainId,
+        string memory protocol
+    )
+        public
+        pure
+        returns (address poolManager, address positionManager)
+    {
+        bytes32 key = keccak256(bytes(protocol));
+        if (key == UNISWAP) {
+            return official(chainId);
+        }
+        if (key == ELYSPUMP && chainId == ChainId.ELYSIUM) {
+            return (0x5fb015a49f5b35073f9Ce01C2aDb287A75F89600, 0x1f9b957071228a3190280e062Cc62a3f66b6a13A);
+        }
+        revert("No V4 deployment for this protocol on this chain");
     }
 
     /// The chain's official Uniswap V4 deployment.
