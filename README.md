@@ -271,6 +271,36 @@ Worth knowing:
 - It cannot prove the sender may transact on a permissioned chain. Gas
   estimation succeeds for any address.
 
+### Uniswap V4 helpers for a fork on its own PoolManager
+
+`UniswapV4Helpers` binds one PoolManager and one PositionManager at
+construction, so every V4 deployment needs its own helper: the chain's official
+Uniswap one, and each fork that runs its own PoolManager (a fork that only adds
+a hook on Uniswap's managers uses Uniswap's helper). `UniswapV4HelpersDeployer`
+lists them by protocol in `managers(chainId, protocol)`, and `PROTOCOL` picks
+one (default `uniswap`). Before broadcasting it checks that the PositionManager
+is bound to that PoolManager.
+
+ElysPump's own V4 on Elysium (PoolManager `0x5fb015a49f5b35073f9Ce01C2aDb287A75F89600`,
+PositionManager `0x1f9b957071228a3190280e062Cc62a3f66b6a13A`):
+
+```bash
+# dry run: prints the helper's CREATE2 address, sends nothing
+$ PROTOCOL=elyspump DEPLOYER_ADDRESS=<public address> \
+    ./.bash/deploy.sh UniswapV4HelpersDeployer.s.sol elysium
+
+# broadcast
+$ PROTOCOL=elyspump ./.bash/deploy.sh UniswapV4HelpersDeployer.s.sol elysium broadcast
+```
+
+It is deployed at `0x4E5CC9e7fBC4A0B363022E36Ce2BCB70DD2227a3`
+(`broadcast/UniswapV4HelpersDeployer.s.sol/99901/`). Without `PROTOCOL` the same
+command deploys the helper for Uniswap's official Elysium deployment.
+
+To add another fork, add its `(chainId, protocol)` entry to `managers` with a
+test in `test/unit/concrete/script/UniswapV4HelpersDeployer.t.sol`, then declare
+the deployed helper as the fork's `helpers` address in shortcuts-standards.
+
 ---
 
 ## Verification

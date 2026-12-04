@@ -3,14 +3,57 @@ pragma solidity ^0.8.28;
 
 import { UniswapV4Helpers } from "../src/helpers/UniswapV4Helpers.sol";
 import { ChainId } from "../src/libraries/DataTypes.sol";
+import { IPositionManager } from "@uniswap/v4-periphery/src/interfaces/IPositionManager.sol";
 import { Script } from "forge-std/Script.sol";
 
 contract UniswapV4HelpersDeployer is Script {
+    bytes32 private constant UNISWAP = keccak256("uniswap");
+    bytes32 private constant ELYSPUMP = keccak256("elyspump");
+
+    /// A helper reads prices from one PoolManager and encodes for one PositionManager, so it is
+    /// deployed per V4 deployment. PROTOCOL picks it where a chain has several (default: uniswap,
+    /// the chain's official one), e.g. `PROTOCOL=elyspump` for ElysPump's own on Elysium.
     function run() public returns (UniswapV4Helpers uniswapV4Helpers, address poolManager, address positionManager) {
+        return deploy(vm.envOr("PROTOCOL", string("uniswap")));
+    }
+
+    function deploy(string memory protocol)
+        public
+        returns (UniswapV4Helpers uniswapV4Helpers, address poolManager, address positionManager)
+    {
+        (poolManager, positionManager) = managers(block.chainid, protocol);
+        // A PositionManager settles through the PoolManager it was built with: another pairing would
+        // read one deployment's prices and mint in another.
+        if (address(IPositionManager(positionManager).poolManager()) != poolManager) {
+            revert("PositionManager is bound to another PoolManager");
+        }
+
         vm.startBroadcast();
+        uniswapV4Helpers = new UniswapV4Helpers{ salt: "UniswapV4Helpers" }(poolManager, positionManager);
+        vm.stopBroadcast();
+    }
 
-        uint256 chainId = block.chainid;
+    /// The V4 deployment of `protocol` on `chainId`. Forks on their own PoolManager are listed here.
+    function managers(
+        uint256 chainId,
+        string memory protocol
+    )
+        public
+        pure
+        returns (address poolManager, address positionManager)
+    {
+        bytes32 key = keccak256(bytes(protocol));
+        if (key == UNISWAP) {
+            return official(chainId);
+        }
+        if (key == ELYSPUMP && chainId == ChainId.ELYSIUM) {
+            return (0x5fb015a49f5b35073f9Ce01C2aDb287A75F89600, 0x1f9b957071228a3190280e062Cc62a3f66b6a13A);
+        }
+        revert("No V4 deployment for this protocol on this chain");
+    }
 
+    /// The chain's official Uniswap V4 deployment.
+    function official(uint256 chainId) public pure returns (address poolManager, address positionManager) {
         if (chainId == ChainId.ETHEREUM) {
             poolManager = 0x000000000004444c5dc75cB358380D2e3dE08A90;
             positionManager = 0xbD216513d74C8cf14cf4747E6AaA6420FF64ee9e;
@@ -56,12 +99,11 @@ contract UniswapV4HelpersDeployer is Script {
         } else if (chainId == ChainId.INK) {
             poolManager = 0x360E68faCcca8cA495c1B759Fd9EEe466db9FB32;
             positionManager = 0x1b35d13a2E2528f192637F14B05f0Dc0e7dEB566;
+        } else if (chainId == ChainId.ELYSIUM) {
+            poolManager = 0xE2e105d3F7209A9DA11f83cCf3E7398a753823F1;
+            positionManager = 0x1d1C51b9d07fD27d36412A2b66CC23D19Eb3E518;
         } else {
             revert("No pool manager");
         }
-
-        uniswapV4Helpers = new UniswapV4Helpers{ salt: "UniswapV4Helpers" }(poolManager, positionManager);
-
-        vm.stopBroadcast();
     }
 }
