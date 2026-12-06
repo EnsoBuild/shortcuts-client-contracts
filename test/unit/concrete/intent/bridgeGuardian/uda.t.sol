@@ -181,6 +181,18 @@ contract BridgeGuardian_Uda_Test is EphemeralIntentExecutor_Unit_Concrete_Test {
     /// 1:1 through Across: the floor is the whole deposit, the rule takes no fee, and a payer's
     /// subsidy pays the relayer. The payer signs for the intent address and the intent's id.
     function test_Usdt_Subsidized_DeliversTheWholeDeposit() external {
+        _usdtSubsidized(0);
+    }
+
+    /// Dust landing before the keeper's transaction raises the handed amount and the handoff floor
+    /// with it. The subsidy still holds, since the handed amount stays above its signed floor, and the
+    /// output, set a little above the deposit, still covers the handoff floor.
+    function test_Usdt_Subsidized_DustBeforeTheRun() external {
+        _usdtSubsidized(1);
+    }
+
+    function _usdtSubsidized(uint256 dust) internal {
+        uint256 slack = 0.01e6; // what a deposit may grow by between signing and the run
         Intent memory intent = _uda();
         intent.constraints.rules[1].fees = new Fee[](0);
         intent.constraints.handoffs[1].minAmount = 4; // USDT consumed
@@ -194,7 +206,7 @@ contract BridgeGuardian_Uda_Test is EphemeralIntentExecutor_Unit_Concrete_Test {
         vm.prank(payer);
         s_usdt.approve(address(Subsidies.PERMIT2), FEE);
 
-        Execution memory e = _execution(intent, DEPOSIT);
+        Execution memory e = _execution(intent, DEPOSIT + slack);
         uint32 fillDeadline = uint32(block.timestamp + 2 hours);
         Subsidies.Deposit memory d = Subsidies.Deposit({
             caller: at,
@@ -208,18 +220,19 @@ contract BridgeGuardian_Uda_Test is EphemeralIntentExecutor_Unit_Concrete_Test {
                 minAmount: DEPOSIT,
                 deadline: uint64(block.timestamp + 6 hours)
             }),
-            amount: DEPOSIT,
-            outputAmount: DEPOSIT,
+            minAmount: DEPOSIT,
+            outputAmount: DEPOSIT + slack,
             fillDeadline: fillDeadline
         });
         BridgeGuardian.Subsidy memory subsidy = Subsidies.sign(s_guardian, key, address(s_usdt), FEE, 0, d);
-        e.contexts[1] = abi.encode(uint256(0), keccak256("across"), abi.encode(DEPOSIT, fillDeadline, subsidy));
+        e.contexts[1] = abi.encode(uint256(0), keccak256("across"), abi.encode(DEPOSIT + slack, fillDeadline, subsidy));
 
+        s_usdt.mint(at, dust);
         _run(s_keeper, root, e);
 
         MockAcrossSpokePool.Deposit memory deposited = s_spokePool.last();
-        assertEq(deposited.inputAmount, DEPOSIT + FEE, "the deposit plus the subsidy");
-        assertEq(deposited.outputAmount, DEPOSIT, "1:1");
+        assertEq(deposited.inputAmount, DEPOSIT + dust + FEE, "the deposit plus the subsidy");
+        assertEq(deposited.outputAmount, DEPOSIT + slack, "at least the whole deposit");
         assertEq(s_usdt.balanceOf(payer), 0, "the payer paid the fee");
         assertEq(s_usdt.balanceOf(s_keeper), 0, "the rule took no fee");
     }

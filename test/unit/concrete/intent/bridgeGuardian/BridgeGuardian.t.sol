@@ -28,6 +28,8 @@ contract BridgeGuardian_Unit_Concrete_Test is Test {
     address internal s_usdtBnb = makeAddr("USDT on BNB Chain");
 
     uint256 internal constant FEE = 0.5e6;
+    /// The least handed amount a subsidy pays for.
+    uint256 internal constant MIN_SUBSIDIZED = AMOUNT - 1e6;
 
     address internal s_payer;
     uint256 internal s_payerKey;
@@ -123,7 +125,7 @@ contract BridgeGuardian_Unit_Concrete_Test is Test {
             caller: caller,
             intentHash: keccak256("intent"),
             obligation: o,
-            amount: AMOUNT,
+            minAmount: MIN_SUBSIDIZED,
             maxFee: maxFee,
             minFinalityThreshold: 1000
         });
@@ -164,7 +166,7 @@ contract BridgeGuardian_Unit_Concrete_Test is Test {
             caller: caller,
             intentHash: keccak256("intent"),
             obligation: o,
-            amount: AMOUNT,
+            minAmount: MIN_SUBSIDIZED,
             outputAmount: outputAmount,
             fillDeadline: fillDeadline
         });
@@ -172,8 +174,20 @@ contract BridgeGuardian_Unit_Concrete_Test is Test {
     }
 
     function _accept(Token memory token, Obligation memory o, bytes memory context) internal returns (bytes32) {
+        return _accept(token, o, context, AMOUNT);
+    }
+
+    function _accept(
+        Token memory token,
+        Obligation memory o,
+        bytes memory context,
+        uint256 amount
+    )
+        internal
+        returns (bytes32)
+    {
         vm.prank(s_intent);
-        return s_guardian.accept(keccak256("intent"), s_user, s_keeper, token, AMOUNT, o, context);
+        return s_guardian.accept(keccak256("intent"), s_user, s_keeper, token, amount, o, context);
     }
 
     // CCTP
@@ -441,6 +455,58 @@ contract BridgeGuardian_Unit_Concrete_Test is Test {
         _accept(usdt, o, context);
     }
 
+    /// The payer signs a floor for the handed amount: a deposit landing before the keeper's
+    /// transaction leaves the signature valid, as does an amount at the floor itself.
+    function test_Across_Subsidy_AnyAmountAboveTheFloor() external {
+        s_usdt.mint(s_intent, AMOUNT);
+        Obligation memory o = _obligation(s_guardian.ACROSS(), s_usdtArbitrum, AMOUNT);
+        uint32 fillDeadline = uint32(block.timestamp + 2 hours);
+        Token memory usdt = _token(address(s_usdt));
+
+        _accept(
+            usdt,
+            o,
+            _acrossContext(AMOUNT, fillDeadline, _subsidy(s_intent, o, AMOUNT, fillDeadline, FEE, 0)),
+            MIN_SUBSIDIZED
+        );
+        assertEq(s_spokePool.last().inputAmount, MIN_SUBSIDIZED + FEE, "the least signed for, plus the fee");
+
+        _accept(
+            usdt,
+            o,
+            _acrossContext(AMOUNT, fillDeadline, _subsidy(s_intent, o, AMOUNT, fillDeadline, FEE, 1)),
+            AMOUNT + 1e6
+        );
+        assertEq(s_spokePool.last().inputAmount, AMOUNT + 1e6 + FEE, "more than signed for, plus the fee");
+        assertEq(s_spokePool.last().outputAmount, AMOUNT, "the signed output either way");
+    }
+
+    /// A handed amount below the signed floor is refused before the payer is charged: the fee never
+    /// tops up a balance shrunk before the run.
+    function test_Across_Subsidy_BelowTheFloor_Reverts() external {
+        Obligation memory o = _obligation(s_guardian.ACROSS(), s_usdtArbitrum, AMOUNT);
+        uint32 fillDeadline = uint32(block.timestamp + 2 hours);
+        bytes memory context = _acrossContext(AMOUNT, fillDeadline, _subsidy(s_intent, o, AMOUNT, fillDeadline, FEE, 0));
+        Token memory usdt = _token(address(s_usdt));
+
+        vm.expectRevert(
+            abi.encodeWithSelector(BridgeGuardian.BelowSubsidy.selector, MIN_SUBSIDIZED - 1, MIN_SUBSIDIZED)
+        );
+        _accept(usdt, o, context, MIN_SUBSIDIZED - 1);
+    }
+
+    /// The floor is signed: lowering it voids the signature.
+    function test_Across_Subsidy_OtherFloor_Reverts() external {
+        Obligation memory o = _obligation(s_guardian.ACROSS(), s_usdtArbitrum, AMOUNT);
+        uint32 fillDeadline = uint32(block.timestamp + 2 hours);
+        BridgeGuardian.Subsidy memory subsidy = _subsidy(s_intent, o, AMOUNT, fillDeadline, FEE, 0);
+        subsidy.minAmount = 0;
+        bytes memory context = _acrossContext(AMOUNT, fillDeadline, subsidy);
+        Token memory usdt = _token(address(s_usdt));
+        vm.expectRevert(SignatureVerification.InvalidSigner.selector);
+        _accept(usdt, o, context);
+    }
+
     /// The payer's fee tops up the burn, so the recipient receives the whole handed amount.
     function test_Cctp_Subsidy_DeliversTheHandedAmount() external {
         Obligation memory o = _obligation(s_guardian.CCTP(), s_usdcArbitrum, AMOUNT);
@@ -485,6 +551,30 @@ contract BridgeGuardian_Unit_Concrete_Test is Test {
         bytes memory signed = _cctpContext(FEE, subsidy);
         vm.expectRevert(SignatureVerification.InvalidSigner.selector);
         _accept(usdc, o, signed);
+    }
+
+    /// A burn subsidy binds a floor too: any handed amount at or above it is topped up, one below it
+    /// is refused, and a lowered floor voids the signature.
+    function test_Cctp_Subsidy_Floor() external {
+        s_usdc.mint(s_intent, AMOUNT);
+        Obligation memory o = _obligation(s_guardian.CCTP(), s_usdcArbitrum, AMOUNT / 2);
+        Token memory usdc = _token(address(s_usdc));
+
+        BridgeGuardian.Subsidy memory widened = _burnSubsidy(s_intent, o, FEE, FEE);
+        widened.minAmount = 0;
+        bytes memory voided = _cctpContext(FEE, widened);
+        vm.expectRevert(SignatureVerification.InvalidSigner.selector);
+        _accept(usdc, o, voided);
+
+        bytes memory context = _cctpContext(FEE, _burnSubsidy(s_intent, o, FEE, FEE));
+        vm.expectRevert(
+            abi.encodeWithSelector(BridgeGuardian.BelowSubsidy.selector, MIN_SUBSIDIZED - 1, MIN_SUBSIDIZED)
+        );
+        _accept(usdc, o, context, MIN_SUBSIDIZED - 1);
+
+        _accept(usdc, o, context, AMOUNT + 1e6);
+        (uint256 amount,,,,,,) = s_messenger.last();
+        assertEq(amount, AMOUNT + 1e6 + FEE, "more than signed for, plus the fee");
     }
 
     // Records

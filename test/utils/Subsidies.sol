@@ -14,10 +14,10 @@ library Subsidies {
 
     bytes32 internal constant TOKEN_PERMISSIONS_TYPEHASH = keccak256("TokenPermissions(address token,uint256 amount)");
     bytes32 internal constant PERMIT_DEPOSIT_TYPEHASH = keccak256(
-        "PermitWitnessTransferFrom(TokenPermissions permitted,address spender,uint256 nonce,uint256 deadline,Deposit witness)Deposit(address caller,bytes32 intentHash,address refund,address recipient,uint256 chainId,address output,uint256 amount,uint256 outputAmount,uint32 fillDeadline)TokenPermissions(address token,uint256 amount)"
+        "PermitWitnessTransferFrom(TokenPermissions permitted,address spender,uint256 nonce,uint256 deadline,Deposit witness)Deposit(address caller,bytes32 intentHash,address refund,address recipient,uint256 chainId,address output,uint256 minAmount,uint256 outputAmount,uint32 fillDeadline)TokenPermissions(address token,uint256 amount)"
     );
     bytes32 internal constant PERMIT_BURN_TYPEHASH = keccak256(
-        "PermitWitnessTransferFrom(TokenPermissions permitted,address spender,uint256 nonce,uint256 deadline,Burn witness)Burn(address caller,bytes32 intentHash,address recipient,uint256 chainId,uint256 amount,uint256 maxFee,uint32 minFinalityThreshold)TokenPermissions(address token,uint256 amount)"
+        "PermitWitnessTransferFrom(TokenPermissions permitted,address spender,uint256 nonce,uint256 deadline,Burn witness)Burn(address caller,bytes32 intentHash,address recipient,uint256 chainId,uint256 minAmount,uint256 maxFee,uint32 minFinalityThreshold)TokenPermissions(address token,uint256 amount)"
     );
 
     /// The CCTP burn a subsidy pays for, as the guardian hashes it.
@@ -25,7 +25,7 @@ library Subsidies {
         address caller;
         bytes32 intentHash;
         Obligation obligation;
-        uint256 amount;
+        uint256 minAmount;
         uint256 maxFee;
         uint32 minFinalityThreshold;
     }
@@ -35,7 +35,7 @@ library Subsidies {
         address caller;
         bytes32 intentHash;
         Obligation obligation;
-        uint256 amount;
+        uint256 minAmount;
         uint256 outputAmount;
         uint32 fillDeadline;
     }
@@ -50,9 +50,10 @@ library Subsidies {
     )
         internal
         view
-        returns (BridgeGuardian.Subsidy memory)
+        returns (BridgeGuardian.Subsidy memory subsidy)
     {
-        return _sign(guardian, key, token, fee, nonce, PERMIT_DEPOSIT_TYPEHASH, witness(guardian, d));
+        subsidy = _sign(guardian, key, token, fee, nonce, PERMIT_DEPOSIT_TYPEHASH, witness(guardian, d));
+        subsidy.minAmount = d.minAmount;
     }
 
     function sign(
@@ -65,9 +66,10 @@ library Subsidies {
     )
         internal
         view
-        returns (BridgeGuardian.Subsidy memory)
+        returns (BridgeGuardian.Subsidy memory subsidy)
     {
-        return _sign(guardian, key, token, fee, nonce, PERMIT_BURN_TYPEHASH, witness(guardian, b));
+        subsidy = _sign(guardian, key, token, fee, nonce, PERMIT_BURN_TYPEHASH, witness(guardian, b));
+        subsidy.minAmount = b.minAmount;
     }
 
     function witness(BridgeGuardian guardian, Deposit memory d) internal view returns (bytes32) {
@@ -81,7 +83,7 @@ library Subsidies {
                 o.recipient,
                 o.chainId,
                 o.token,
-                d.amount,
+                d.minAmount,
                 d.outputAmount,
                 d.fillDeadline
             )
@@ -97,7 +99,7 @@ library Subsidies {
                 b.intentHash,
                 o.recipient,
                 o.chainId,
-                b.amount,
+                b.minAmount,
                 b.maxFee,
                 b.minFinalityThreshold
             )
@@ -123,7 +125,12 @@ library Subsidies {
         bytes32 digest = keccak256(abi.encodePacked("\x19\x01", PERMIT2.DOMAIN_SEPARATOR(), structHash));
         (uint8 v, bytes32 r, bytes32 s) = VM.sign(key, digest);
         return BridgeGuardian.Subsidy({
-            payer: VM.addr(key), fee: fee, nonce: nonce, deadline: deadline, signature: abi.encodePacked(r, s, v)
+            payer: VM.addr(key),
+            fee: fee,
+            minAmount: 0,
+            nonce: nonce,
+            deadline: deadline,
+            signature: abi.encodePacked(r, s, v)
         });
     }
 }

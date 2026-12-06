@@ -643,19 +643,31 @@ EnsoRouter for exactly those amounts.
   - **The band.** The keeper chooses `outputAmount` at or above the floor. The
     deposit's value above the output goes to whichever relayer fills it. A
     keeper that also relays competes for it with every other relayer.
-- **Subsidies.** A subsidy `(payer, fee, nonce, deadline, signature)` lets
-  someone other than the owner pay the bridge's fee (the Across relayer, or
+- **Subsidies.** A subsidy `(payer, fee, minAmount, nonce, deadline, signature)`
+  lets someone other than the owner pay the bridge's fee (the Across relayer, or
   Circle's fast-transfer fee), so a template can set the floor to the consumed
   amount and still be delivered (1:1 delivery).
   - A zero fee pays nothing and the other fields are ignored.
-  - Otherwise the guardian pulls `fee` of the input token from `payer` through
+  - Otherwise the handed amount must be at least `minAmount` (`BelowSubsidy`),
+    and the guardian pulls `fee` of the input token from `payer` through
     Permit2's `permitWitnessTransferFrom`, at the canonical Permit2 address, and
     deposits or burns `amount + fee`.
+  - The payer signs a floor, not the amount: a rule that drains hands over the
+    whole balance at execution, so a deposit landing before the keeper's
+    transaction, even one unit, would otherwise void the signature. A larger
+    amount costs the payer nothing, since the fee is fixed and the signed
+    `outputAmount` or `maxFee` bounds the bridge call. The floor stops the owner
+    shrinking the balance before the run, through an owner refund and a token
+    re-deposited to keep the rule executable, and taking the fee: an unfillable
+    Across deposit refunds it to the owner, and CCTP mints what Circle doesn't
+    charge to the recipient. Across's `outputAmount` stays fixed, so a keeper
+    delivering 1:1 against a `CONSUMED` floor sets it a little above the balance
+    it signs for.
   - The witness is the bridge call, with `caller = msg.sender`:
     - Across:
-      `Deposit(caller, intentHash, refund, recipient, chainId, output, amount, outputAmount, fillDeadline)`.
+      `Deposit(caller, intentHash, refund, recipient, chainId, output, minAmount, outputAmount, fillDeadline)`.
     - CCTP:
-      `Burn(caller, intentHash, recipient, chainId, amount, maxFee, minFinalityThreshold)`.
+      `Burn(caller, intentHash, recipient, chainId, minAmount, maxFee, minFinalityThreshold)`.
       The delivered token is fixed by `chainId`.
   - `accept` is permissionless and its `intentHash` is the caller's claim, so
     the binding to `msg.sender` is what stops a copied signature being spent
@@ -788,9 +800,10 @@ anything is funded.
   slow fill, which pays the deposit's input less the LP fee whatever the output.
   A subsidized deposit's input is the handed amount plus the fee, so a slow fill
   still delivers the handed amount while the fee covers the LP fee.
-- **A subsidy signs the exact handed amount.** A deposit arriving before the
-  keeper's transaction changes the amount, and the payer's signature no longer
-  matches: the keeper signs again. Liveness only.
+- **A subsidy signs a floor on the handed amount.** Deposits arriving before the
+  keeper's transaction leave the signature valid. Across's `outputAmount` is
+  still fixed, so deposits that push the `CONSUMED` floor past it fail the run
+  (`BelowMinimum`) until the keeper requotes. Liveness only.
 - **Same-transaction `SELFDESTRUCT`.** An address is reused because its executor
   is created and destroyed in one transaction (EIP-6780). A fork that removed
   that exemption would leave each address able to run once; there is no guard
@@ -912,24 +925,26 @@ Unit tests:
   exclusive relayer, `ZeroAmount`, `UnexpectedValue`, the `Accepted` fields and
   receipts counting up. Subsidies run against Permit2 etched at its canonical
   address. For Across: a 1:1 deposit topped up by the fee, a signature for
-  another caller or another deposit (`InvalidSigner`), and a replayed nonce. For
-  CCTP: a burn topped up to cover `maxFee`, a fee short of it (`BelowMinimum`),
-  and a signature for another caller, a higher `maxFee` or another recipient
-  (`InvalidSigner`). `test/utils/Subsidies.sol` signs them. Also `uda.t.sol`, a
-  deposit-address template end to end (USDC via CCTP, USDT via Across, both in
-  one execution, and a subsidized 1:1 Across leg whose payer signs for the
-  intent address and the intent's id). On that template it also covers two rules
-  naming one handoff or comparing one balance change (`MALFORMED`), a handoff
-  minimum of zero, and the refund order against an owner the token blocks
-  (`MockBlockingERC20`, a token with a blocklist as USDC and USDT have). A
-  keeper swap then runs through the guardian to Across: the whole route output
-  is deposited, a route that keeps the output and hands one unit reverts on the
-  swap floor though its declared output meets the guardian's, and the handoff
-  alone is no bound (`CUSTODIAL`). With the handed asset already at the address,
-  an `OUTPUT` handoff takes only the route's output and the rest stays, under
-  either frame; a direct rule for that asset, listed first, hands its own; a
-  `BALANCE` handoff takes the held asset too, under either frame; and an unknown
-  mode is `MALFORMED`.
+  another caller or another deposit (`InvalidSigner`), a replayed nonce, handed
+  amounts at and above the signed floor, one below it (`BelowSubsidy`), and a
+  lowered floor (`InvalidSigner`). For CCTP: a burn topped up to cover `maxFee`,
+  a fee short of it (`BelowMinimum`), a signature for another caller, a higher
+  `maxFee` or another recipient (`InvalidSigner`), and the same floor checks.
+  `test/utils/Subsidies.sol` signs them. Also `uda.t.sol`, a deposit-address
+  template end to end (USDC via CCTP, USDT via Across, both in one execution,
+  and a subsidized 1:1 Across leg whose payer signs for the intent address and
+  the intent's id, run as signed and with a unit of dust landing first). On that
+  template it also covers two rules naming one handoff or comparing one balance
+  change (`MALFORMED`), a handoff minimum of zero, and the refund order against
+  an owner the token blocks (`MockBlockingERC20`, a token with a blocklist as
+  USDC and USDT have). A keeper swap then runs through the guardian to Across:
+  the whole route output is deposited, a route that keeps the output and hands
+  one unit reverts on the swap floor though its declared output meets the
+  guardian's, and the handoff alone is no bound (`CUSTODIAL`). With the handed
+  asset already at the address, an `OUTPUT` handoff takes only the route's
+  output and the rest stays, under either frame; a direct rule for that asset,
+  listed first, hands its own; a `BALANCE` handoff takes the held asset too,
+  under either frame; and an unknown mode is `MALFORMED`.
 
 Forge runs each top-level test call as its own transaction here, so transient
 storage doesn't persist between calls in a test. The lock test runs its sequence

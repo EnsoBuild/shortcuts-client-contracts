@@ -28,24 +28,28 @@ contract BridgeGuardian is IIntentGuardian {
 
     /// The Permit2 witness of a subsidy: the Across deposit the fee pays for.
     bytes32 public constant DEPOSIT_TYPEHASH = keccak256(
-        "Deposit(address caller,bytes32 intentHash,address refund,address recipient,uint256 chainId,address output,uint256 amount,uint256 outputAmount,uint32 fillDeadline)"
+        "Deposit(address caller,bytes32 intentHash,address refund,address recipient,uint256 chainId,address output,uint256 minAmount,uint256 outputAmount,uint32 fillDeadline)"
     );
     string internal constant DEPOSIT_WITNESS =
-        "Deposit witness)Deposit(address caller,bytes32 intentHash,address refund,address recipient,uint256 chainId,address output,uint256 amount,uint256 outputAmount,uint32 fillDeadline)TokenPermissions(address token,uint256 amount)";
+        "Deposit witness)Deposit(address caller,bytes32 intentHash,address refund,address recipient,uint256 chainId,address output,uint256 minAmount,uint256 outputAmount,uint32 fillDeadline)TokenPermissions(address token,uint256 amount)";
 
     /// The Permit2 witness of a subsidy: the CCTP burn the fee pays for.
     bytes32 public constant BURN_TYPEHASH = keccak256(
-        "Burn(address caller,bytes32 intentHash,address recipient,uint256 chainId,uint256 amount,uint256 maxFee,uint32 minFinalityThreshold)"
+        "Burn(address caller,bytes32 intentHash,address recipient,uint256 chainId,uint256 minAmount,uint256 maxFee,uint32 minFinalityThreshold)"
     );
     string internal constant BURN_WITNESS =
-        "Burn witness)Burn(address caller,bytes32 intentHash,address recipient,uint256 chainId,uint256 amount,uint256 maxFee,uint32 minFinalityThreshold)TokenPermissions(address token,uint256 amount)";
+        "Burn witness)Burn(address caller,bytes32 intentHash,address recipient,uint256 chainId,uint256 minAmount,uint256 maxFee,uint32 minFinalityThreshold)TokenPermissions(address token,uint256 amount)";
 
     /// A top-up for a handoff: `fee` of the input token, pulled from `payer` through Permit2 with
     /// `payer`'s signature over the bridge call it pays for (a Deposit for Across, a Burn for CCTP).
-    /// A zero fee pays nothing, and the other fields are ignored.
+    /// The payer signs a floor for the handed amount, `minAmount`, not the amount itself: a deposit
+    /// landing before the keeper's transaction adds to what is handed, and the signature still
+    /// holds. The floor keeps the fee from topping up a balance shrunk before the run. A zero fee
+    /// pays nothing, and the other fields are ignored.
     struct Subsidy {
         address payer;
         uint256 fee;
+        uint256 minAmount;
         uint256 nonce;
         uint256 deadline;
         bytes signature;
@@ -91,6 +95,7 @@ contract BridgeGuardian is IIntentGuardian {
     error Unsupported();
     error ZeroAmount();
     error UnexpectedValue();
+    error BelowSubsidy(uint256 amount, uint256 minAmount);
 
     /// Zero addresses are valid: a zero messenger or spoke pool means that bridge isn't on this chain.
     // forge-lint: disable-next-item(missing-zero-check)
@@ -226,12 +231,12 @@ contract BridgeGuardian is IIntentGuardian {
                     intentHash,
                     obligation.recipient,
                     obligation.chainId,
-                    amount,
+                    subsidy.minAmount,
                     maxFee,
                     minFinalityThreshold
                 )
             );
-            _subsidize(input, subsidy, witness, BURN_WITNESS);
+            _subsidize(input, amount, subsidy, witness, BURN_WITNESS);
         }
         IERC20(input).forceApprove(address(tokenMessenger), burned);
         // Anyone may submit the attestation on the destination (destinationCaller = 0).
@@ -309,12 +314,12 @@ contract BridgeGuardian is IIntentGuardian {
                     obligation.recipient,
                     obligation.chainId,
                     obligation.token,
-                    amount,
+                    subsidy.minAmount,
                     outputAmount,
                     fillDeadline
                 )
             );
-            _subsidize(input, subsidy, witness, DEPOSIT_WITNESS);
+            _subsidize(input, amount, subsidy, witness, DEPOSIT_WITNESS);
         }
         uint256 deposited = amount + subsidy.fee;
         IERC20(input).forceApprove(address(spokePool), deposited);
@@ -335,10 +340,22 @@ contract BridgeGuardian is IIntentGuardian {
         );
     }
 
-    /// Pulls the subsidy's fee from its payer. The witness binds the caller, so a copy of the
-    /// signature can't be spent through another caller, and binds the bridge call, so the fee pays
-    /// for that call alone. An unfilled Across deposit refunds the fee to the owner with the rest.
-    function _subsidize(address input, Subsidy memory subsidy, bytes32 witness, string memory witnessType) private {
+    /// Pulls the subsidy's fee from its payer, once the handed amount is at least the signed floor.
+    /// The witness binds the caller, so a copy of the signature can't be spent through another
+    /// caller, and binds the bridge call, so the fee pays for that call alone. An unfilled Across
+    /// deposit refunds the fee to the owner with the rest.
+    function _subsidize(
+        address input,
+        uint256 amount,
+        Subsidy memory subsidy,
+        bytes32 witness,
+        string memory witnessType
+    )
+        private
+    {
+        if (amount < subsidy.minAmount) {
+            revert BelowSubsidy(amount, subsidy.minAmount);
+        }
         PERMIT2.permitWitnessTransferFrom(
             ISignatureTransfer.PermitTransferFrom({
                 permitted: ISignatureTransfer.TokenPermissions({ token: input, amount: subsidy.fee }),

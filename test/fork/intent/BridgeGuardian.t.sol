@@ -141,7 +141,7 @@ contract BridgeGuardian_Fork_Test is Test {
                 caller: s_intent,
                 intentHash: keccak256("intent"),
                 obligation: o,
-                amount: AMOUNT,
+                minAmount: AMOUNT,
                 maxFee: maxFee,
                 minFinalityThreshold: finality
             });
@@ -193,7 +193,7 @@ contract BridgeGuardian_Fork_Test is Test {
                 caller: s_intent,
                 intentHash: keccak256("intent"),
                 obligation: o,
-                amount: AMOUNT,
+                minAmount: AMOUNT,
                 outputAmount: output,
                 fillDeadline: fillDeadline
             });
