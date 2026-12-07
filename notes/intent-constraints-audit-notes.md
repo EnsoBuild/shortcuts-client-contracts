@@ -21,11 +21,12 @@ Scope:
 - `src/interfaces/IIntent.sol`, `IEphemeralFactory.sol`, `IIntentLock.sol`,
   `IIntentRouter.sol`, `IIntentGuardian.sol`, `IIntentCounter.sol`,
   `IIntentOracle.sol`, `bridges/ITokenMessengerV2.sol`,
-  `bridges/IAcrossSpokePool.sol`
+  `bridges/IAcrossSpokePool.sol`, `bridges/IRelayDepository.sol`
 - `src/libraries/IntentEvaluator.sol`, `IntentHash.sol`, `IntentRecord.sol`
 - `src/wallet/EphemeralIntentExecutor.sol`, `src/factory/EphemeralFactory.sol`
 - `src/router/IntentRouter.sol`
-- `src/intent/BridgeGuardian.sol`, `src/intent/IntentCounter.sol`
+- `src/intent/BridgeGuardian.sol`, `src/intent/RelayOrders.sol`,
+  `src/intent/IntentCounter.sol`
 - `script/IntentDeployment.sol`, `BridgeConfig.sol`, `EphemeralDeployer.s.sol`,
   `IntentDeployer.s.sol`, `IntentRouterDeployer.s.sol`,
   `IntentCounterDeployer.s.sol`, `BridgeGuardianDeployer.s.sol`,
@@ -585,7 +586,7 @@ EnsoRouter for exactly those amounts.
   address's owner is a field of a leaf anyone can build. A guardian that acts on
   the owner's account must accept calls from the IntentRouter alone.
 
-**`BridgeGuardian`** is FORWARD over CCTP V2 and Across.
+**`BridgeGuardian`** is FORWARD over CCTP V2, Across and Relay.
 
 - **Structure.** It is non-upgradeable, has no admin, and its per-chain
   configuration is fixed at construction. Nothing rests in it.
@@ -643,6 +644,53 @@ EnsoRouter for exactly those amounts.
   - **The band.** The keeper chooses `outputAmount` at or above the floor. The
     deposit's value above the output goes to whichever relayer fills it. A
     keeper that also relays competes for it with every other relayer.
+- **Relay.**
+  - A Relay deposit commits on-chain only to `(depositor, token, amount, id)`.
+    The id is the domainless EIP-712 struct hash of a Relay settlement order
+    (version `"v1"`, `RelayOrders.ORDER_TYPEHASH`), and Relay's Oracle credits a
+    solver from the deposit only for a fill matching that order. The keeper's
+    params are the order from Relay's quote, `abi.encode(RelayOrders.Order)`;
+    the guardian checks it against the obligation, recomputes its id, and
+    deposits `amount` with `depositErc20(obligation.refund, input, amount, id)`.
+  - `relayChains` maps a chain id to the keccak of its Relay chain slug and its
+    fill contract, the `fillContract` an order's `extraData` names
+    (`abi.encode(address)`). The local chain must be listed, and the depository
+    set, or the method reverts `UnsupportedMethod`. The destination must be
+    listed and must not be the local chain (`UnsupportedDestination`).
+  - The depositor is `obligation.refund`, held to the owner as for Across
+    (`RefundToCaller`, `RefundNotOwner`).
+  - The order must have (`InvalidOrder` otherwise):
+    - version `"v1"`, and no fees;
+    - exactly one input, paying the local slug, the handed token and exactly the
+      handed amount;
+    - at least one refund, each either on the local chain to `obligation.refund`
+      in the handed token, or on the destination to `obligation.recipient` in
+      the delivered token, through that chain's fill contract. Relay's quotes
+      list both;
+    - an output on the destination slug with exactly one payment, to
+      `obligation.recipient` in `obligation.token`, no calls, through the
+      destination's fill contract.
+  - Addresses in an order must be exactly their 20 bytes; a padded word is
+    another order and is refused.
+  - The payment's `minimumAmount` must be at least the obligation's
+    (`BelowMinimum`), in the delivered token's units. The output deadline
+    follows Across's `fillDeadline` rules (`DeadlineTooLate`,
+    `DeadlineTooEarly`). Relay quotes a deadline about a week out, so a Relay
+    handoff needs an obligation deadline at least that far.
+  - The keeper chooses only what reaches no one's funds: `solverChainId`,
+    `solver`, `salt`, `expectedAmount`, and the refunds' `minimumAmount` and
+    `deadline`. Relay's quotes leave refund minimums at zero, so a refund's
+    amount rests on Relay's settlement, as a fill's does.
+  - The input must equal the handed amount, so a deposit landing before the
+    keeper's transaction voids the quote and the keeper requotes. A Relay
+    handoff takes no subsidy, and only ERC-20 inputs.
+  - Trust: delivery and refunds rest on Relay's Oracle and Allocator, as
+    Across's rest on its relayers and dispute window and CCTP's on Circle's
+    attestation.
+  - The order is decoded from the calldata context (`RelayOrders.decode`), not
+    from the memory copy of params: the memory decoder of the nested struct is
+    too deep for the stack once inlined. `accept` has already decoded the
+    context, so its params offset and length are in bounds.
 - **Subsidies.** A subsidy `(payer, fee, minAmount, nonce, deadline, signature)`
   lets someone other than the owner pay the bridge's fee (the Across relayer, or
   Circle's fast-transfer fee), so a template can set the floor to the consumed
@@ -712,17 +760,20 @@ The router's init code includes the factory's predicted address, so the router's
 address depends on the factory's. `IntentRouterDeployer` requires the factory to
 be deployed first.
 
-`BridgeConfig` holds the CCTP table (domain and native USDC) and the Across
-chains (chain id and SpokePool); Across needs no token list. Each guardian takes
-every other listed chain as a destination of its method. Before deploying,
-`_checkLocal` checks on-chain:
+`BridgeConfig` holds the CCTP table (domain and native USDC), the Across chains
+(chain id and SpokePool) and the Relay chains (chain id, slug and fill contract,
+from Relay's chains API and live quotes); neither Across nor Relay needs a token
+list. Each guardian takes every other listed chain as a destination of its
+method; Relay's table includes the local chain, which its orders name too.
+Before deploying, `_checkLocal` checks on-chain:
 
 - the messenger's local domain;
 - a non-zero burn limit for USDC;
-- the SpokePool's `chainId`.
+- the SpokePool's `chainId`;
+- code at the Relay Depository and the local fill contract.
 
-After deploying, the deployer reads every CCTP and Across destination back from
-the guardian.
+After deploying, the deployer reads every CCTP, Across and Relay destination
+back from the guardian.
 
 `IntentDeploymentsWriter` forks every `rpc_endpoints` entry. It lists each chain
 where the factory is deployed, and writes `deployments.json` into the intent
@@ -869,10 +920,14 @@ anything is funded.
 13. **`IntentRecord` arithmetic.** Window anchoring, the terminal check order,
     and that `start ≤ now` is enforced before `block.timestamp - start`.
 14. **`BridgeGuardian` parameters the keeper controls.** CCTP `maxFee` and
-    finality; Across `outputAmount` and `fillDeadline`; the subsidy on either.
-    None should let the keeper deliver below `minAmount`, change the recipient,
-    or redirect a refund. A subsidy should never let anyone spend a payer's fee
-    on a bridge call the payer didn't sign for.
+    finality; Across `outputAmount` and `fillDeadline`; the subsidy on either;
+    the whole Relay order. None should let the keeper deliver below `minAmount`,
+    change the recipient, or redirect a refund. A subsidy should never let
+    anyone spend a payer's fee on a bridge call the payer didn't sign for. For
+    Relay: that `RelayOrders.id` is Relay's `getOrderId` for every order the
+    guardian accepts (type strings, referenced-type order, arrays of structs and
+    of bytes), and that no order field the guardian leaves to the keeper changes
+    who is paid or how much.
 15. **Lint suppressions.** Each `forge-lint` disable states its reason. The
     evaluator disables `calls-loop` and `require-revert-in-loop` library-wide:
     every loop runs over committed lists, and any revert aborts the whole
@@ -930,21 +985,32 @@ Unit tests:
   lowered floor (`InvalidSigner`). For CCTP: a burn topped up to cover `maxFee`,
   a fee short of it (`BelowMinimum`), a signature for another caller, a higher
   `maxFee` or another recipient (`InvalidSigner`), and the same floor checks.
-  `test/utils/Subsidies.sol` signs them. Also `uda.t.sol`, a deposit-address
-  template end to end (USDC via CCTP, USDT via Across, both in one execution,
-  and a subsidized 1:1 Across leg whose payer signs for the intent address and
-  the intent's id, run as signed and with a unit of dust landing first). On that
-  template it also covers two rules naming one handoff or comparing one balance
-  change (`MALFORMED`), a handoff minimum of zero, and the refund order against
-  an owner the token blocks (`MockBlockingERC20`, a token with a blocklist as
-  USDC and USDT have). A keeper swap then runs through the guardian to Across:
-  the whole route output is deposited, a route that keeps the output and hands
-  one unit reverts on the swap floor though its declared output meets the
-  guardian's, and the handoff alone is no bound (`CUSTODIAL`). With the handed
-  asset already at the address, an `OUTPUT` handoff takes only the route's
-  output and the rest stays, under either frame; a direct rule for that asset,
-  listed first, hands its own; a `BALANCE` handoff takes the held asset too,
-  under either frame; and an unknown mode is `MALFORMED`.
+  `test/utils/Subsidies.sol` signs them. `Relay.t.sol` runs an order from a live
+  Relay quote: `RelayOrders.id` equals the quote's `orderId`, the guardian
+  deposits against it with the owner as depositor, and the keeper's own fields
+  (solver, salt, expected amount, refund minimums and deadlines) are accepted.
+  Each other field changed alone is refused: another version, fees, two inputs,
+  the payment's chain, token or amount (a deposit landing first), no refund, a
+  refund to the keeper, crossed between owner and recipient, in another token,
+  on a third chain or through another contract, the output's chain, two
+  payments, a payment to the keeper, a padded recipient, another delivered
+  token, destination calls, another fill contract; then the floor, both deadline
+  checks, an unlisted or local destination, a chain without Relay, and the owner
+  refund checks. Also `uda.t.sol`, a deposit-address template end to end (USDC
+  via CCTP, USDT via Across, both in one execution, and a subsidized 1:1 Across
+  leg whose payer signs for the intent address and the intent's id, run as
+  signed and with a unit of dust landing first). On that template it also covers
+  two rules naming one handoff or comparing one balance change (`MALFORMED`), a
+  handoff minimum of zero, and the refund order against an owner the token
+  blocks (`MockBlockingERC20`, a token with a blocklist as USDC and USDT have).
+  A keeper swap then runs through the guardian to Across: the whole route output
+  is deposited, a route that keeps the output and hands one unit reverts on the
+  swap floor though its declared output meets the guardian's, and the handoff
+  alone is no bound (`CUSTODIAL`). With the handed asset already at the address,
+  an `OUTPUT` handoff takes only the route's output and the rest stays, under
+  either frame; a direct rule for that asset, listed first, hands its own; a
+  `BALANCE` handoff takes the held asset too, under either frame; and an unknown
+  mode is `MALFORMED`.
 
 Forge runs each top-level test call as its own transaction here, so transient
 storage doesn't persist between calls in a test. The lock test runs its sequence
@@ -963,7 +1029,8 @@ Off-chain, the intent SDK's suite runs the deployed `IntentEvaluator.check`
 against the SDK's port, and compares `IntentRouter.hash` and
 `EphemeralFactory.getAddress` with the SDK's own derivations. It also signs a
 subsidy for each method with the SDK's typed data and has `BridgeGuardian`
-accept it through Permit2.
+accept it through Permit2. It checks `relayOrderId` against a live quote's
+`orderId`, and has `BridgeGuardian` deposit a Relay order against the SDK's id.
 
 ---
 
@@ -974,8 +1041,14 @@ accept it through Permit2.
   on accounts an outside party can credit.
 - **SDK interface.** The SDK must follow the current `Accepted` ABI and topic,
   the context's leading value word, the CCTP and Across params with their
-  subsidy, handoff minimums in the delivered token's units, and the router and
-  factory addresses.
+  subsidy, the Relay order, handoff minimums in the delivered token's units, and
+  the router and factory addresses.
+- **Relay fork test.** No fork test runs a deposit into the live Relay
+  Depository yet, and no order is checked against a fill on a destination.
+- **Relay order format.** Relay's SDK already defines a second order format
+  (`ORDER_V2_EIP712_TYPES`); the guardian accepts `"v1"` only. Quotes come from
+  `POST /quote/v2` until it is retired on 2027-02-23; `/quote/v3` needs an API
+  key and returns the order with `includeProtocolData`.
 - **Tempo.** Deployment there is untested: anvil cannot estimate gas on a fork.
   Dry-run against the live RPC first.
 - **Codecs.** The backend and alpha-scanners codecs must move to this format

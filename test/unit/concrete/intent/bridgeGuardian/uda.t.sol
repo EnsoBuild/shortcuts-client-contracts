@@ -18,6 +18,7 @@ import {
 } from "../../../../../src/interfaces/IIntent.sol";
 import { Level, Obligation } from "../../../../../src/interfaces/IIntentGuardian.sol";
 import { IAcrossSpokePool } from "../../../../../src/interfaces/bridges/IAcrossSpokePool.sol";
+import { IRelayDepository } from "../../../../../src/interfaces/bridges/IRelayDepository.sol";
 import { ITokenMessengerV2 } from "../../../../../src/interfaces/bridges/ITokenMessengerV2.sol";
 import { IntentEvaluator } from "../../../../../src/libraries/IntentEvaluator.sol";
 import { MockBlockingERC20 } from "../../../../mocks/MockBlockingERC20.sol";
@@ -61,7 +62,9 @@ contract BridgeGuardian_Uda_Test is EphemeralIntentExecutor_Unit_Concrete_Test {
             address(s_usdc),
             destinations,
             IAcrossSpokePool(address(s_spokePool)),
-            acrossDestinations
+            acrossDestinations,
+            IRelayDepository(address(0)),
+            new BridgeGuardian.RelayChain[](0)
         );
     }
 

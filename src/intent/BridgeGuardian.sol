@@ -4,21 +4,27 @@ pragma solidity ^0.8.28;
 import { Token, TokenType } from "../interfaces/IEnsoRouter.sol";
 import { IIntentGuardian, Level, Obligation, Status } from "../interfaces/IIntentGuardian.sol";
 import { IAcrossSpokePool } from "../interfaces/bridges/IAcrossSpokePool.sol";
+import { IRelayDepository } from "../interfaces/bridges/IRelayDepository.sol";
 import { ITokenMessengerV2 } from "../interfaces/bridges/ITokenMessengerV2.sol";
+import { RelayOrders } from "./RelayOrders.sol";
 import { ISignatureTransfer } from "@uniswap/permit2/src/interfaces/ISignatureTransfer.sol";
 import { IERC20, SafeERC20 } from "openzeppelin-contracts/token/ERC20/utils/SafeERC20.sol";
 
 /// @title BridgeGuardian
-/// @notice A FORWARD guardian over CCTP and Across. It builds each bridge call from the obligation
-///         itself, so the destination, recipient, delivered asset and minimum are the intent's, never
-///         the keeper's. Funds pass through within `accept` and nothing rests here. Delivery then
-///         relies on the bridge alone: there is no bond and no settlement.
+/// @notice A FORWARD guardian over CCTP, Across and Relay. It builds or checks each bridge call
+///         against the obligation itself, so the destination, recipient, delivered asset and minimum
+///         are the intent's, never the keeper's. Funds pass through within `accept` and nothing rests
+///         here. Delivery then relies on the bridge alone: there is no bond and no settlement.
 /// @dev Non-upgradeable, with no admin. One deployment per chain, configured at construction.
 contract BridgeGuardian is IIntentGuardian {
     using SafeERC20 for IERC20;
 
     bytes32 public constant CCTP = keccak256("cctp");
     bytes32 public constant ACROSS = keccak256("across");
+    bytes32 public constant RELAY = keccak256("relay");
+
+    /// The Relay order version this guardian checks; any other is refused.
+    bytes32 internal constant RELAY_ORDER_VERSION = keccak256("v1");
 
     /// An Across deposit stays open to fills for at least this long.
     uint256 internal constant MIN_FILL_WINDOW = 30 minutes;
@@ -67,6 +73,19 @@ contract BridgeGuardian is IIntentGuardian {
         address usdc;
     }
 
+    /// A Relay chain: its Relay chain slug, and the contract Relay's solvers fill and refund through
+    /// there (the `fillContract` of an order's extraData).
+    struct RelayChain {
+        uint256 chainId;
+        string slug;
+        address fill;
+    }
+
+    struct Relay {
+        bytes32 slug;
+        address fill;
+    }
+
     /// CCTP on this chain; zero when CCTP isn't supported here.
     ITokenMessengerV2 public immutable tokenMessenger;
     address public immutable usdc;
@@ -77,6 +96,11 @@ contract BridgeGuardian is IIntentGuardian {
     /// Chains with an Across SpokePool. Across refunds an unfilled deposit only through the destination's
     /// SpokePool, so a deposit to any other chain could never be refunded.
     mapping(uint256 chainId => bool) public acrossDestinations;
+    /// Relay's Depository on this chain; zero when Relay isn't supported here.
+    IRelayDepository public immutable relayDepository;
+    /// Every Relay chain this guardian knows, this one included: the keccak of its slug, and its fill
+    /// contract. A chain absent here is no Relay destination.
+    mapping(uint256 chainId => Relay chain) public relayChains;
     uint256 private s_accepted;
 
     /// `payer` topped up the bridge call of `receipt` with `fee` of its input token.
@@ -96,19 +120,28 @@ contract BridgeGuardian is IIntentGuardian {
     error ZeroAmount();
     error UnexpectedValue();
     error BelowSubsidy(uint256 amount, uint256 minAmount);
+    error InvalidOrder();
 
-    /// Zero addresses are valid: a zero messenger or spoke pool means that bridge isn't on this chain.
+    /// Zero addresses are valid: a zero messenger, spoke pool or depository means that bridge isn't
+    /// on this chain. Relay needs this chain among `relayChains_`, for the order's input and refund.
     // forge-lint: disable-next-item(missing-zero-check)
     constructor(
         ITokenMessengerV2 tokenMessenger_,
         address usdc_,
         CctpDestination[] memory destinations,
         IAcrossSpokePool spokePool_,
-        uint256[] memory acrossDestinations_
+        uint256[] memory acrossDestinations_,
+        IRelayDepository relayDepository_,
+        RelayChain[] memory relayChains_
     ) {
         tokenMessenger = tokenMessenger_;
         usdc = usdc_;
         spokePool = spokePool_;
+        relayDepository = relayDepository_;
+        for (uint256 i; i < relayChains_.length; ++i) {
+            RelayChain memory c = relayChains_[i];
+            relayChains[c.chainId] = Relay({ slug: keccak256(bytes(c.slug)), fill: c.fill });
+        }
         for (uint256 i; i < destinations.length; ++i) {
             CctpDestination memory d = destinations[i];
             cctpDestinations[d.chainId] = Domain({ domain: d.domain, usdc: d.usdc });
@@ -125,7 +158,7 @@ contract BridgeGuardian is IIntentGuardian {
     /// @inheritdoc IIntentGuardian
     /// @param context abi.encode(uint256 value, bytes32 method, bytes params). `value` is the call
     ///        value the evaluator forwards, always 0 here. `method` must equal the obligation's when
-    ///        it names one; params are the method's own (see _cctp and _across).
+    ///        it names one; params are the method's own (see _cctp, _across and _relay).
     function accept(
         bytes32 intentHash,
         address owner,
@@ -139,7 +172,7 @@ contract BridgeGuardian is IIntentGuardian {
         payable
         returns (bytes32 receipt)
     {
-        // Neither method charges a messaging fee in native.
+        // No method charges a messaging fee in native.
         if (msg.value > 0) {
             revert UnexpectedValue();
         }
@@ -158,6 +191,8 @@ contract BridgeGuardian is IIntentGuardian {
             subsidy = _cctp(intentHash, input, amount, obligation, params);
         } else if (method == ACROSS) {
             subsidy = _across(intentHash, owner, input, amount, obligation, params);
+        } else if (method == RELAY) {
+            _relay(owner, input, amount, obligation, context);
         } else {
             revert UnsupportedMethod(method);
         }
@@ -279,31 +314,16 @@ contract BridgeGuardian is IIntentGuardian {
         if (!acrossDestinations[obligation.chainId]) {
             revert UnsupportedDestination(obligation.chainId);
         }
-        // The depositor receives Across's own refunds. A refund to the intent address would arrive as
-        // a fresh deposit and trigger the rule again.
-        if (obligation.refund == address(0) || obligation.refund == msg.sender) {
-            revert RefundToCaller();
-        }
-        // The depositor can also sign a speed-up that lowers the output and changes the recipient, so
-        // only the owner may be the depositor.
-        if (obligation.refund != owner) {
-            revert RefundNotOwner();
-        }
+        // The depositor receives Across's own refunds, and can sign a speed-up that lowers the output
+        // and changes the recipient, so only the owner may be the depositor.
+        _refundToOwner(owner, obligation);
         uint256 outputAmount;
         uint32 fillDeadline;
         (outputAmount, fillDeadline, subsidy) = abi.decode(params, (uint256, uint32, Subsidy));
         if (outputAmount < obligation.minAmount) {
             revert BelowMinimum(outputAmount, obligation.minAmount);
         }
-        if (fillDeadline > obligation.deadline) {
-            revert DeadlineTooLate(fillDeadline, obligation.deadline);
-        }
-        // A deposit that expires at birth can't be filled: the keeper would keep its fee for nothing.
-        // A validator's few seconds of timestamp drift are immaterial against the window.
-        // forge-lint: disable-next-item(block-timestamp)
-        if (fillDeadline < block.timestamp + MIN_FILL_WINDOW) {
-            revert DeadlineTooEarly(fillDeadline);
-        }
+        _window(fillDeadline, obligation.deadline);
         if (subsidy.fee > 0) {
             bytes32 witness = keccak256(
                 abi.encode(
@@ -338,6 +358,124 @@ contract BridgeGuardian is IIntentGuardian {
             0,
             ""
         );
+    }
+
+    /// Relay: a solver delivers the order's output on the destination, and Relay's Oracle credits it
+    /// from this deposit only for a fill matching the order behind the deposit's id. The keeper
+    /// brings the order from Relay's quote; the guardian recomputes its id here and checks every term
+    /// that reaches the user against the obligation, so the keeper chooses only the solver, the salt,
+    /// the expected amount and the refunds' minimums and deadlines. Relay's quotes leave refund
+    /// minimums at zero: a refund's amount is Relay's settlement to keep, as a fill's is.
+    ///   - version: "v1", the format this guardian hashes;
+    ///   - inputs: exactly one, paying `amount` of the handed token on this chain;
+    ///   - refunds: at least one, each either on this chain in the handed token to the owner, or on
+    ///     the destination in the delivered token to the recipient, through that chain's fill
+    ///     contract. A refund to the intent address would arrive as a fresh deposit;
+    ///   - output: exactly one payment on the destination, of the delivered token to the recipient,
+    ///     with a minimum at least the obligation's, no calls, through the destination's fill contract;
+    ///   - output deadline: within the obligation's, and far enough out to be filled;
+    ///   - fees: none.
+    /// The input must equal the handed amount: a deposit landing before the keeper's transaction
+    /// raises what is handed, and the keeper requotes. `minimumAmount` counts in the delivered token's
+    /// units, so no decimals are needed here.
+    /// params: abi.encode(RelayOrders.Order order)
+    function _relay(
+        address owner,
+        address input,
+        uint256 amount,
+        Obligation calldata obligation,
+        bytes calldata context
+    )
+        private
+    {
+        Relay memory local = relayChains[block.chainid];
+        if (address(relayDepository) == address(0) || local.fill == address(0)) {
+            revert UnsupportedMethod(RELAY);
+        }
+        Relay memory destination = relayChains[obligation.chainId];
+        if (destination.fill == address(0) || obligation.chainId == block.chainid) {
+            revert UnsupportedDestination(obligation.chainId);
+        }
+        // The Depository credits the depositor: the owner, as Across's.
+        _refundToOwner(owner, obligation);
+
+        RelayOrders.Order memory order = RelayOrders.decode(context);
+        if (
+            keccak256(bytes(order.version)) != RELAY_ORDER_VERSION || order.inputs.length != 1 || order.fees.length != 0
+        ) {
+            revert InvalidOrder();
+        }
+        RelayOrders.Input memory paid = order.inputs[0];
+        if (
+            keccak256(bytes(paid.payment.chainId)) != local.slug || !_is(paid.payment.currency, input)
+                || paid.payment.amount != amount || paid.refunds.length == 0
+        ) {
+            revert InvalidOrder();
+        }
+        for (uint256 i; i < paid.refunds.length; ++i) {
+            RelayOrders.InputRefund memory r = paid.refunds[i];
+            bytes32 slug = keccak256(bytes(r.chainId));
+            bool valid = slug == local.slug
+                ? _is(r.recipient, obligation.refund) && _is(r.currency, input) && _through(r.extraData, local.fill)
+                : slug == destination.slug && _is(r.recipient, obligation.recipient)
+                    && _is(r.currency, obligation.token) && _through(r.extraData, destination.fill);
+            if (!valid) {
+                revert InvalidOrder();
+            }
+        }
+
+        RelayOrders.Output memory output = order.output;
+        if (
+            keccak256(bytes(output.chainId)) != destination.slug || output.payments.length != 1
+                || output.calls.length != 0 || !_through(output.extraData, destination.fill)
+        ) {
+            revert InvalidOrder();
+        }
+        RelayOrders.OutputPayment memory payment = output.payments[0];
+        if (!_is(payment.recipient, obligation.recipient) || !_is(payment.currency, obligation.token)) {
+            revert InvalidOrder();
+        }
+        if (payment.minimumAmount < obligation.minAmount) {
+            revert BelowMinimum(payment.minimumAmount, obligation.minAmount);
+        }
+        _window(output.deadline, obligation.deadline);
+
+        IERC20(input).forceApprove(address(relayDepository), amount);
+        relayDepository.depositErc20(obligation.refund, input, amount, RelayOrders.id(order));
+    }
+
+    /// The obligation's refund must be the owner: never zero, and never the caller, where a refund
+    /// would arrive as a fresh deposit and trigger the rule again.
+    function _refundToOwner(address owner, Obligation calldata obligation) private view {
+        if (obligation.refund == address(0) || obligation.refund == msg.sender) {
+            revert RefundToCaller();
+        }
+        if (obligation.refund != owner) {
+            revert RefundNotOwner();
+        }
+    }
+
+    /// A bridge deadline must fall within the obligation's, and leave the bridge time to fill: a
+    /// deposit that expires at birth can't be filled, and the keeper would keep its fee for nothing.
+    /// A validator's few seconds of timestamp drift are immaterial against the window.
+    function _window(uint32 deadline, uint64 latest) private view {
+        if (deadline > latest) {
+            revert DeadlineTooLate(deadline, latest);
+        }
+        // forge-lint: disable-next-item(block-timestamp)
+        if (deadline < block.timestamp + MIN_FILL_WINDOW) {
+            revert DeadlineTooEarly(deadline);
+        }
+    }
+
+    /// Whether an order's address field is exactly `account`'s raw 20 bytes.
+    function _is(bytes memory value, address account) private pure returns (bool) {
+        return keccak256(value) == keccak256(abi.encodePacked(account));
+    }
+
+    /// Whether an order's extraData is exactly `abi.encode(fill)`: the fill contract it goes through.
+    function _through(bytes memory extraData, address fill) private pure returns (bool) {
+        return keccak256(extraData) == keccak256(abi.encode(fill));
     }
 
     /// Pulls the subsidy's fee from its payer, once the handed amount is at least the signed floor.

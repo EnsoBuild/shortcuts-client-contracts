@@ -12,7 +12,11 @@ contract BridgeGuardianDeployer is BridgeConfig {
     function run() public returns (BridgeGuardian guardian) {
         _requireSupported();
         GuardianConfig memory config = _guardianConfig();
-        require(config.tokenMessenger != address(0) || config.spokePool != address(0), "no bridge on this chain");
+        require(
+            config.tokenMessenger != address(0) || config.spokePool != address(0)
+                || config.relayDepository != address(0),
+            "no bridge on this chain"
+        );
         // Subsidies are pulled through Permit2 at its canonical address (BridgeGuardian.PERMIT2).
         require(PERMIT2.code.length != 0, "Permit2 is not deployed");
         _checkLocal(config);
@@ -28,6 +32,12 @@ contract BridgeGuardianDeployer is BridgeConfig {
         }
         for (uint256 i; i < config.acrossDestinations.length; ++i) {
             require(guardian.acrossDestinations(config.acrossDestinations[i]), "across destination mismatch");
+        }
+        require(address(guardian.relayDepository()) == config.relayDepository, "relayDepository mismatch");
+        for (uint256 i; i < config.relayChains.length; ++i) {
+            BridgeGuardian.RelayChain memory c = config.relayChains[i];
+            (bytes32 slug, address fill) = guardian.relayChains(c.chainId);
+            require(slug == keccak256(bytes(c.slug)) && fill == c.fill, "relay chain mismatch");
         }
     }
 }

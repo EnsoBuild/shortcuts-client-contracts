@@ -88,7 +88,10 @@ contract IntentDeploymentsWriter is BridgeConfig {
 
     /// The bridge guardian built from this chain's BridgeConfig, when it is deployed.
     function _guardians(GuardianConfig memory config) internal returns (string memory) {
-        if (config.tokenMessenger == address(0) && config.spokePool == address(0)) {
+        if (
+            config.tokenMessenger == address(0) && config.spokePool == address(0)
+                && config.relayDepository == address(0)
+        ) {
             return "{}";
         }
         address guardian = _predicted(GUARDIAN_SALT, _guardianCreationCode(config));
@@ -99,8 +102,10 @@ contract IntentDeploymentsWriter is BridgeConfig {
         vm.serializeAddress(key, "address", guardian);
         vm.serializeString(key, "level", _level(IIntentGuardian(guardian).level()));
 
-        string[] memory methods =
-            new string[]((config.tokenMessenger != address(0) ? 1 : 0) + (config.spokePool != address(0) ? 1 : 0));
+        string[] memory methods = new string[](
+            (config.tokenMessenger != address(0) ? 1 : 0) + (config.spokePool != address(0) ? 1 : 0)
+                + (config.relayDepository != address(0) ? 1 : 0)
+        );
         uint256 n;
         if (config.tokenMessenger != address(0)) {
             methods[n++] = "cctp";
@@ -117,6 +122,18 @@ contract IntentDeploymentsWriter is BridgeConfig {
                 destinations[i] = vm.toString(config.acrossDestinations[i]);
             }
             vm.serializeString(key, "acrossDestinations", destinations);
+        }
+        if (config.relayDepository != address(0)) {
+            methods[n++] = "relay";
+            // Every Relay chain but this one: the guardian refuses a same-chain order.
+            string[] memory destinations = new string[](config.relayChains.length - 1);
+            uint256 d;
+            for (uint256 i; i < config.relayChains.length; ++i) {
+                if (config.relayChains[i].chainId != _chainId()) {
+                    destinations[d++] = vm.toString(config.relayChains[i].chainId);
+                }
+            }
+            vm.serializeString(key, "relayDestinations", destinations);
         }
         string memory entry = vm.serializeString(key, "methods", methods);
         return vm.serializeString(string.concat(key, "-set"), "bridge", entry);

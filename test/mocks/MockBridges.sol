@@ -2,6 +2,7 @@
 pragma solidity ^0.8.28;
 
 import { IAcrossSpokePool } from "../../src/interfaces/bridges/IAcrossSpokePool.sol";
+import { IRelayDepository } from "../../src/interfaces/bridges/IRelayDepository.sol";
 import { ITokenMessengerV2 } from "../../src/interfaces/bridges/ITokenMessengerV2.sol";
 import { IERC20 } from "openzeppelin-contracts/token/ERC20/IERC20.sol";
 
@@ -108,6 +109,27 @@ contract MockAcrossSpokePool is IAcrossSpokePool {
             message
         );
         ++deposits;
+    }
+
+    function last() external view returns (Deposit memory) {
+        return s_last;
+    }
+}
+
+/// Records depositErc20 and pulls the deposit, as Relay's Depository does.
+contract MockRelayDepository is IRelayDepository {
+    struct Deposit {
+        address depositor;
+        address token;
+        uint256 amount;
+        bytes32 id;
+    }
+
+    Deposit private s_last;
+
+    function depositErc20(address depositor, address token, uint256 amount, bytes32 id) external {
+        IERC20(token).transferFrom(msg.sender, address(this), amount);
+        s_last = Deposit(depositor, token, amount, id);
     }
 
     function last() external view returns (Deposit memory) {

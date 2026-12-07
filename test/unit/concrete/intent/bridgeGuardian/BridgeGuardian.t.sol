@@ -5,6 +5,7 @@ import { BridgeGuardian } from "../../../../../src/intent/BridgeGuardian.sol";
 import { Token, TokenType } from "../../../../../src/interfaces/IEnsoRouter.sol";
 import { IIntentGuardian, Level, Obligation, Status } from "../../../../../src/interfaces/IIntentGuardian.sol";
 import { IAcrossSpokePool } from "../../../../../src/interfaces/bridges/IAcrossSpokePool.sol";
+import { IRelayDepository } from "../../../../../src/interfaces/bridges/IRelayDepository.sol";
 import { ITokenMessengerV2 } from "../../../../../src/interfaces/bridges/ITokenMessengerV2.sol";
 import { MockAcrossSpokePool, MockTokenMessengerV2 } from "../../../../mocks/MockBridges.sol";
 import { MockERC20 } from "../../../../mocks/MockERC20.sol";
@@ -56,7 +57,9 @@ contract BridgeGuardian_Unit_Concrete_Test is Test {
             address(s_usdc),
             destinations,
             IAcrossSpokePool(address(s_spokePool)),
-            acrossDestinations
+            acrossDestinations,
+            IRelayDepository(address(0)),
+            new BridgeGuardian.RelayChain[](0)
         );
 
         s_usdc.mint(s_intent, AMOUNT);

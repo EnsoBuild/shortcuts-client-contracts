@@ -23,8 +23,9 @@ interface IAcrossChain {
 }
 
 /// BridgeGuardian's per-chain configuration: the CCTP V2 domain table, the Across spoke pool and the
-/// Across destination chains. The guardian has no admin, so this is fixed into each deployment: a new
-/// CCTP or Across chain, or a new bridge address, means a new guardian, and new leaves naming it.
+/// Across destination chains, and the Relay Depository and Relay chain table. The guardian has no
+/// admin, so this is fixed into each deployment: a new CCTP, Across or Relay chain, or a new bridge
+/// address, means a new guardian, and new leaves naming it.
 /// Across needs no token or route list: the intent commits the delivered token and its minimum in
 /// that token's units.
 ///
@@ -45,7 +46,15 @@ abstract contract BridgeConfig is IntentDeployment {
         BridgeGuardian.CctpDestination[] destinations;
         address spokePool;
         uint256[] acrossDestinations;
+        address relayDepository;
+        BridgeGuardian.RelayChain[] relayChains;
     }
+
+    /// Relay's Depository and fill contract (erc20Router) at their usual address; Linea has its own.
+    address internal constant RELAY_DEPOSITORY = 0x4cD00E387622C35bDDB9b4c962C136462338BC31;
+    address internal constant RELAY_FILL = 0x0729E2a4716d9f7dD17858d5d504426D228697f7;
+    address internal constant RELAY_DEPOSITORY_LINEA = 0x59916DA825D2D2eC1BF878D71c88826F6633ecca;
+    address internal constant RELAY_FILL_LINEA = 0x6328ea02d28131e58B28E55c6258258A30d90E05;
 
     /// An Across chain: its chain id and its SpokePool.
     struct AcrossChain {
@@ -57,13 +66,66 @@ abstract contract BridgeConfig is IntentDeployment {
     function _guardianConfig() internal view returns (GuardianConfig memory config) {
         (config.tokenMessenger, config.usdc, config.destinations) = _cctp();
         (config.spokePool, config.acrossDestinations) = _across();
+        (config.relayDepository, config.relayChains) = _relay();
     }
 
     function _guardianCreationCode(GuardianConfig memory config) internal pure returns (bytes memory) {
         bytes memory args = abi.encode(
-            config.tokenMessenger, config.usdc, config.destinations, config.spokePool, config.acrossDestinations
+            config.tokenMessenger,
+            config.usdc,
+            config.destinations,
+            config.spokePool,
+            config.acrossDestinations,
+            config.relayDepository,
+            config.relayChains
         );
         return abi.encodePacked(type(BridgeGuardian).creationCode, args);
+    }
+
+    /// This chain's Relay Depository (zero when Relay isn't here), and every Relay chain, this one
+    /// included: the guardian checks an order's input and refunds against this chain's entry.
+    function _relay() internal view returns (address depository, BridgeGuardian.RelayChain[] memory chains) {
+        chains = _relayChains();
+        uint256 chainId = _chainId();
+        for (uint256 i; i < chains.length; ++i) {
+            if (chains[i].chainId == chainId) {
+                depository = chainId == ChainId.LINEA ? RELAY_DEPOSITORY_LINEA : RELAY_DEPOSITORY;
+                return (depository, chains);
+            }
+        }
+        return (address(0), new BridgeGuardian.RelayChain[](0));
+    }
+
+    /// Relay chains among Enso's chains: chain id, Relay's chain slug, and the fill contract an
+    /// order's extraData names there. From Relay's chains API (`protocol.v2.chainId`, the
+    /// `erc20Router`), and the orders of live quotes.
+    function _relayChains() internal pure returns (BridgeGuardian.RelayChain[] memory c) {
+        c = new BridgeGuardian.RelayChain[](25);
+        c[0] = _r(ChainId.ETHEREUM, "ethereum");
+        c[1] = _r(ChainId.OPTIMISM, "optimism");
+        c[2] = _r(ChainId.BINANCE, "bnb");
+        c[3] = _r(ChainId.GNOSIS, "gnosis");
+        c[4] = _r(ChainId.UNICHAIN, "unichain");
+        c[5] = _r(ChainId.POLYGON, "polygon");
+        c[6] = _r(ChainId.MONAD, "monad");
+        c[7] = _r(ChainId.SONIC, "sonic");
+        c[8] = _r(ChainId.ZKSYNC, "zksync");
+        c[9] = _r(ChainId.WORLD, "worldchain");
+        c[10] = _r(ChainId.HYPER, "hyperevm");
+        c[11] = _r(ChainId.SONEIUM, "soneium");
+        c[12] = _r(ChainId.TEMPO, "tempo");
+        c[13] = _r(ChainId.MEGAETH, "megaeth");
+        c[14] = _r(ChainId.ROBINHOOD, "robinhood");
+        c[15] = _r(ChainId.ARC, "arc");
+        c[16] = _r(ChainId.BASE, "base");
+        c[17] = _r(ChainId.PLASMA, "plasma");
+        c[18] = _r(ChainId.ARBITRUM, "arbitrum");
+        c[19] = _r(ChainId.AVALANCHE, "avalanche");
+        c[20] = _r(ChainId.INK, "ink");
+        c[21] = BridgeGuardian.RelayChain({ chainId: ChainId.LINEA, slug: "linea", fill: RELAY_FILL_LINEA });
+        c[22] = _r(ChainId.BERACHAIN, "berachain");
+        c[23] = _r(ChainId.PLUME, "plume");
+        c[24] = _r(ChainId.KATANA, "katana");
     }
 
     /// This chain's CCTP messenger and USDC (zero when CCTP isn't here), and every other CCTP chain
@@ -183,6 +245,18 @@ abstract contract BridgeConfig is IntentDeployment {
         if (config.spokePool != address(0)) {
             require(IAcrossChain(config.spokePool).chainId() == chainId, "spoke pool chain mismatch");
         }
+        if (config.relayDepository != address(0)) {
+            require(config.relayDepository.code.length != 0, "Relay depository not deployed");
+            for (uint256 i; i < config.relayChains.length; ++i) {
+                if (config.relayChains[i].chainId == chainId) {
+                    require(config.relayChains[i].fill.code.length != 0, "Relay fill contract not deployed");
+                }
+            }
+        }
+    }
+
+    function _r(uint256 chainId, string memory slug) private pure returns (BridgeGuardian.RelayChain memory) {
+        return BridgeGuardian.RelayChain({ chainId: chainId, slug: slug, fill: RELAY_FILL });
     }
 
     function _d(
