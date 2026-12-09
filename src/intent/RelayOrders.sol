@@ -70,6 +70,7 @@ library RelayOrders {
     string internal constant OUTPUT_PAYMENT_TYPE =
         "OutputPayment(bytes recipient,bytes currency,uint256 minimumAmount,uint256 expectedAmount)";
 
+    // forge-lint: disable-start(encode-packed-collision)
     bytes32 internal constant ORDER_TYPEHASH = keccak256(
         abi.encodePacked(
             "Order(string version,string solverChainId,address solver,uint256 salt,Input[] inputs,Output output,Fee[] fees)",
@@ -81,7 +82,9 @@ library RelayOrders {
             OUTPUT_PAYMENT_TYPE
         )
     );
+    // forge-lint: disable-end(encode-packed-collision)
     bytes32 internal constant INPUT_TYPEHASH = keccak256(
+        // forge-lint: disable-next-line(encode-packed-collision)
         abi.encodePacked("Input(InputPayment payment,InputRefund[] refunds)", INPUT_PAYMENT_TYPE, INPUT_REFUND_TYPE)
     );
     bytes32 internal constant INPUT_PAYMENT_TYPEHASH = keccak256(bytes(INPUT_PAYMENT_TYPE));

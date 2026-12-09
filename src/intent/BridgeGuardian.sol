@@ -420,6 +420,7 @@ contract BridgeGuardian is IIntentGuardian {
                 : slug == destination.slug && _is(r.recipient, obligation.recipient)
                     && _is(r.currency, obligation.token) && _through(r.extraData, destination.fill);
             if (!valid) {
+                // forge-lint: disable-next-line(require-revert-in-loop)
                 revert InvalidOrder();
             }
         }
