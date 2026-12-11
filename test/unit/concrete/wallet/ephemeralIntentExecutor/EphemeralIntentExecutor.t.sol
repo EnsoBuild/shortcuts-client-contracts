@@ -46,6 +46,12 @@ abstract contract EphemeralIntentExecutor_Unit_Concrete_Test is IntentFixtures {
         return IntentHash.leaf(intent);
     }
 
+    /// A leaf's intent id under this factory: the key of its execution record.
+    function _id(Intent memory intent) internal view returns (bytes32) {
+        (,, bytes32 domain) = s_factory.context();
+        return keccak256(abi.encodePacked(hex"1901", domain, IntentHash.leaf(intent)));
+    }
+
     /// A tree of two leaves (sorted-pair hashing), with each leaf's one-element proof.
     function _pair(
         Intent memory a,
@@ -55,8 +61,21 @@ abstract contract EphemeralIntentExecutor_Unit_Concrete_Test is IntentFixtures {
         pure
         returns (bytes32 root, bytes32[] memory proofA, bytes32[] memory proofB)
     {
-        bytes32 leafA = IntentHash.leaf(a);
-        bytes32 leafB = IntentHash.leaf(b);
+        return _pair(a, b, new uint256[](0));
+    }
+
+    /// The same, with the chains a default leaf among them gives way on.
+    function _pair(
+        Intent memory a,
+        Intent memory b,
+        uint256[] memory overrides
+    )
+        internal
+        pure
+        returns (bytes32 root, bytes32[] memory proofA, bytes32[] memory proofB)
+    {
+        bytes32 leafA = _node(a, overrides);
+        bytes32 leafB = _node(b, overrides);
         root = leafA < leafB ? keccak256(abi.encode(leafA, leafB)) : keccak256(abi.encode(leafB, leafA));
         proofA = new bytes32[](1);
         proofA[0] = leafB;
@@ -64,9 +83,16 @@ abstract contract EphemeralIntentExecutor_Unit_Concrete_Test is IntentFixtures {
         proofB[0] = leafA;
     }
 
+    /// A leaf's tree node: a default leaf's also commits to the chains it gives way on.
+    function _node(Intent memory intent, uint256[] memory overrides) internal pure returns (bytes32) {
+        bytes32 leaf = IntentHash.leaf(intent);
+        return intent.chainId == 0 ? IntentHash.cover(leaf, overrides) : leaf;
+    }
+
     function _execution(Intent memory intent) internal pure returns (Execution memory e) {
         e.intent = intent;
         e.proof = new bytes32[](0);
+        e.overrides = new uint256[](0);
         e.routes = new bytes[](0);
         e.contexts = new bytes[](0);
         e.sweep = new Token[](0);

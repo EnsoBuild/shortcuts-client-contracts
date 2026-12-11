@@ -45,6 +45,26 @@ contract KeeperWallet is Ownable2Step {
 
     receive() external payable { }
 
+    /// @notice Accepts ERC1155 transfers, such as a keeper fee paid in an ERC1155 token
+    function onERC1155Received(address, address, uint256, uint256, bytes calldata) external pure returns (bytes4) {
+        return this.onERC1155Received.selector;
+    }
+
+    /// @notice Accepts ERC1155 batch transfers
+    function onERC1155BatchReceived(
+        address,
+        address,
+        uint256[] calldata,
+        uint256[] calldata,
+        bytes calldata
+    )
+        external
+        pure
+        returns (bytes4)
+    {
+        return this.onERC1155BatchReceived.selector;
+    }
+
     /// @notice Executes a single call
     /// @param target The address of the contract to call
     /// @param value The amount of native token to send with the call

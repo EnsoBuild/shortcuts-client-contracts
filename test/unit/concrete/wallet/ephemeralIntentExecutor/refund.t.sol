@@ -2,8 +2,10 @@
 pragma solidity ^0.8.28;
 
 import { Execution } from "../../../../../src/interfaces/IEphemeralFactory.sol";
-import { Codes, Constraints, Intent, Rule } from "../../../../../src/interfaces/IIntent.sol";
+import { Asset, Codes, Constraints, Intent, Refund, Rule } from "../../../../../src/interfaces/IIntent.sol";
+import { IntentEvaluator } from "../../../../../src/libraries/IntentEvaluator.sol";
 import { EphemeralIntentExecutor } from "../../../../../src/wallet/EphemeralIntentExecutor.sol";
+import { MockERC1155 } from "../../../../mocks/MockERC1155.sol";
 import { EphemeralIntentExecutor_Unit_Concrete_Test } from "./EphemeralIntentExecutor.t.sol";
 
 contract EphemeralIntentExecutor_Refund_Test is EphemeralIntentExecutor_Unit_Concrete_Test {
@@ -83,6 +85,76 @@ contract EphemeralIntentExecutor_Refund_Test is EphemeralIntentExecutor_Unit_Con
         e.proof = proof;
         vm.expectRevert(EphemeralIntentExecutor.InvalidProof.selector);
         _run(s_stranger, root, e);
+    }
+
+    /// A chain whose own leaf names another owner is listed in the default leaf's overrides: the
+    /// default leaf's owner can't refund it, while every other chain stays theirs.
+    function test_DefaultLeaf_RevertsOnAnOverriddenChain() external {
+        Intent memory other = _elsewhere();
+        Intent memory fallback_ = _defaultLeaf(s_user);
+        uint256[] memory overrides = new uint256[](2);
+        overrides[0] = block.chainid + 1;
+        overrides[1] = block.chainid;
+        (bytes32 root,, bytes32[] memory proof) = _pair(other, fallback_, overrides);
+        _fund(root, DEPOSIT);
+
+        Execution memory e = _execution(fallback_);
+        e.proof = proof;
+        e.overrides = overrides;
+        e.sweep = _sweepOf(address(s_tokenIn));
+        vm.expectRevert(EphemeralIntentExecutor.Overridden.selector);
+        _run(s_user, root, e);
+
+        // Leaving the chain out of the list fails the proof: the list is committed.
+        e.overrides = new uint256[](1);
+        e.overrides[0] = block.chainid + 1;
+        vm.expectRevert(EphemeralIntentExecutor.InvalidProof.selector);
+        _run(s_user, root, e);
+
+        (root,, proof) = _pair(other, fallback_, e.overrides);
+        _fund(root, DEPOSIT);
+        e.proof = proof;
+        _run(s_user, root, e);
+        assertEq(s_tokenIn.balanceOf(s_user), DEPOSIT, "not overridden here: the owner recovers it");
+    }
+
+    /// Only a default leaf's node commits to a list: one given with a chain leaf fails its proof.
+    function test_OverridesWithAChainLeaf_FailTheProof() external {
+        Intent memory intent = _swapIntent();
+        bytes32 root = _root(intent);
+        _fund(root, DEPOSIT);
+
+        Execution memory e = _execution(intent);
+        e.overrides = new uint256[](1);
+        e.overrides[0] = block.chainid + 1;
+        vm.expectRevert(EphemeralIntentExecutor.InvalidProof.selector);
+        _run(s_user, root, e);
+    }
+
+    /// A refund fee in an ERC1155 is paid in kind; an ERC721 can't pay one.
+    function test_Erc1155RefundFee_IsPaidInKind() external {
+        MockERC1155 multi = new MockERC1155("");
+        Intent memory intent = _swapIntent();
+        Asset[] memory assets = new Asset[](3);
+        assets[0] = intent.constraints.assets[0];
+        assets[1] = intent.constraints.assets[1];
+        assets[2] = Asset({ kind: Codes.ERC1155, chainId: block.chainid, token: address(multi), id: 4 });
+        intent.constraints.assets = assets;
+        Refund[] memory refunds = new Refund[](2);
+        refunds[0] = intent.constraints.refunds[0];
+        refunds[1] = Refund({ asset: 2, fee: 3 });
+        intent.constraints.refunds = refunds;
+        bytes32 root = _root(intent);
+        address at = s_factory.getAddress(root);
+        multi.mint(at, 4, 10);
+        vm.warp(intent.deadline + 1);
+
+        _run(s_stranger, root, _execution(intent));
+        assertEq(multi.balanceOf(s_stranger, 4), 3, "fee in kind");
+        assertEq(multi.balanceOf(s_user, 4), 7, "rest to the owner");
+
+        intent.constraints.assets[2].kind = Codes.ERC721;
+        assertEq(IntentEvaluator.check(intent), IntentEvaluator.MALFORMED, "an ERC721 fee");
     }
 
     function test_AnotherChainsLeaf_Reverts() external {

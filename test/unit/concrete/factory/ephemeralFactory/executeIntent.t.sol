@@ -111,11 +111,13 @@ contract EphemeralFactory_ExecuteIntent_Test is EphemeralFactory_Unit_Concrete_T
         new LockSequence().run(s_factory, new LockCaller(), new LockCaller());
     }
 
-    function test_Records_AreKeyedByTheWriter() external {
+    function test_Records_AreKeyedByTheWriterAndLeaf() external {
         Lifetime memory once = Lifetime({ kind: Codes.ONCE, interval: 0, count: 0 });
+        uint64 start = uint64(block.timestamp);
         vm.prank(s_stranger);
-        assertEq(s_factory.record(once, uint64(block.timestamp)), IntentRecord.ALLOWED, "first write");
-        assertEq(s_factory.verdict(s_stranger, once, uint64(block.timestamp)), IntentRecord.EXHAUSTED, "used");
-        assertEq(s_factory.verdict(s_keeper, once, uint64(block.timestamp)), IntentRecord.ALLOWED, "others untouched");
+        assertEq(s_factory.record("a", once, start), IntentRecord.ALLOWED, "first write");
+        assertEq(s_factory.verdict(s_stranger, "a", once, start), IntentRecord.EXHAUSTED, "used");
+        assertEq(s_factory.verdict(s_stranger, "b", once, start), IntentRecord.ALLOWED, "another leaf untouched");
+        assertEq(s_factory.verdict(s_keeper, "a", once, start), IntentRecord.ALLOWED, "others untouched");
     }
 }
