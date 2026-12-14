@@ -91,12 +91,19 @@ Each `Intent` covers one chain. The router executes one signed `Intent`. An
 ephemeral tree may hold several leaves for the same chain, plus an optional
 default leaf (`chainId 0`). The executor runs whichever leaf the caller proves
 for the current chain, and the caller chooses which. A chain's leaves share the
-address's execution record and its counter key, both of which are keyed by the
-root. So:
+address's counter key, the root; each leaf keeps its own execution record, keyed
+by the executor and the leaf's id. So:
 
-- a `ONCE` lifetime is used up by whichever leaf executes first;
+- a leaf's lifetime is its own: two `ONCE` leaves on one chain each run once;
 - `MATCH_FIRST` order holds only within a leaf;
 - two leaves consuming the same asset let the keeper choose which one takes it.
+
+The tree, not any intent, holds `overrides`: the chains whose own leaf names
+another owner, where the default leaf can't run (§4). The default leaf's tree
+node commits to the list:
+`IntentHash.cover(leaf, overrides) = keccak256(keccak256(abi.encode(leaf, keccak256(abi.encodePacked(overrides)))))`.
+Every other leaf's node is its leaf hash. The double hash keeps the 64-byte
+inner preimage from passing as an internal node.
 
 The two contracts hold an intent's funds differently:
 
@@ -107,7 +114,7 @@ The two contracts hold an intent's funds differently:
 | Leaf / digest              | `keccak256(keccak256(abi.encode(intent)))`        | `hashTypedData(IntentHash.hash(intent))` |
 | Intent id (`Run.id`)       | `keccak256(0x1901 ‖ factory domain ‖ leaf)`       | the EIP-712 digest                       |
 | Counter key (`Run.record`) | the root                                          | the digest                               |
-| Execution record           | `EphemeralFactory.records[executor]`              | `IntentRouter.records[owner][nonce]`     |
+| Execution record           | `EphemeralFactory.records[executor][id]`          | `IntentRouter.records[owner][nonce]`     |
 | Non-OK status              | refund at once                                    | revert `Rejected(status)`                |
 
 `IntentEvaluator` holds all constraint semantics. It is an external library, run
@@ -181,15 +188,20 @@ approval would go to a router the keeper chooses.
 - **Present.** An input is present when the holder's pre-execution holding is at
   least its minimum, and is non-zero when the minimum is zero. ERC721 presence
   means the holder owns the committed token id.
-- **ERC721 holdings.** `BALANCE` and `DELTA` on an ERC721 asset count the
-  committed token: 1 when `ownerOf(id)` is the account, otherwise 0. A token
-  that doesn't exist makes `ownerOf` revert, and the execution with it (liveness
-  only).
-- **Unique entries.** An asset (kind, token, id, and chain, where chain 0 is the
-  leaf's own) and a refund entry are each listed once; a repeat gives
-  `MALFORMED`. What a rule consumes is keyed on the asset's index, so one token
-  under two indices would enter two rules under `MATCH_ALL`, and a refund entry
-  listed twice would pay its fee twice.
+- **ERC721 holdings.** Presence, `BALANCE`, `DELTA` and the frame count the
+  committed token on an ERC721 asset: 1 when `ownerOf(id)` is the account,
+  otherwise 0. `ownerOf` is read tolerantly, so a token that doesn't exist, such
+  as one a route burned, counts 0 rather than reverting.
+- **Unique entries.** Assets and refund entries are each listed once; a repeat
+  gives `MALFORMED`. Assets compare by the holding they read: ERC20 and
+  `POSITION` read one balance, an id counts only for ERC721 and ERC1155, native
+  has neither token nor id, and chain 0 is the leaf's own. What a rule consumes
+  is keyed on the asset's index, so one holding under two indices would enter
+  two rules under `MATCH_ALL`, and a refund entry listed twice would pay its fee
+  twice.
+- **ERC721 refunds pay no fee.** A refund entry on an ERC721 asset with a
+  non-zero fee is `MALFORMED`: one token can't pay a fee in kind and be returned
+  as well.
 - **Active.** A rule is active when its present inputs reach the threshold and
   its `when` guard holds. A rule with no inputs depends on its guard alone.
   - `MATCH_ALL` activates every qualifying rule.
@@ -206,6 +218,10 @@ approval would go to a router the keeper chooses.
   the same post-state view. Either gives `MALFORMED`. Otherwise one delivery
   could satisfy two rules. The key is the asset, not the account, so two rules
   that pay one asset to two accounts are also refused.
+- **One handoff per asset in a rule.** Every handoff an active rule names runs,
+  whatever its group, and each takes its input whole, so two distinct handoffs
+  of one input asset in a rule give `MALFORMED`. One handoff named in two groups
+  is fine.
 - **One routed rule beside a keeper route.** Under `MATCH_ALL`, a leaf with a
   `ROUTE_KEEPER` rule has no other routed rule (`MALFORMED`). Outcomes are
   measured once, after every route, and a committed route's effects aren't known
@@ -318,6 +334,8 @@ is zero or below reverts `NotExecutable`.
 - **Skipped fees.** A non-positive fee is skipped, never inverted. If no
   candidate is present, the keeper goes unpaid.
 - **Payee.** Fees go to `run.caller` and are paid before any route.
+  `KeeperWallet` implements the ERC1155 receiver hooks, so an ERC1155 fee or
+  refund fee paid to it with `safeTransferFrom` lands.
 
 ### 3.8 Handoffs and guardians
 
@@ -330,12 +348,13 @@ level committed in the source's config, or the call reverts `WrongLevel`.
 - `HANDOFF_OUTPUT` (0), what the rule moved:
   - on a rule that runs no route, when the asset is one of its present inputs:
     what the rule consumes, less its fee in that asset;
-  - otherwise, what the route left: the executing contract's balance of the
-    asset, less what an intent address held before the execution that no active
-    rule consumes. That balance stays at the address. The router holds no one's
-    funds, so on the router path its whole balance counts as the route's output.
-    A rule without inputs that pays its fee in the handed asset makes the
-    subtraction underflow and revert.
+  - otherwise, at an intent address, what this rule's own route left of the
+    asset, measured over its route call: the balance after the call less the
+    balance before it, where the before-balance excludes what the route is given
+    of the asset. Another rule's holding, and any balance no route produced,
+    stays at the address. A rule whose route leaves nothing hands over 0, which
+    fails the guardian's minimum. The router holds no one's funds, so on the
+    router path its whole balance counts as the route's output.
 - `HANDOFF_BALANCE` (1): the executing contract's whole balance of the asset,
   which can include dust or other deposits of it, in the same bridge call.
 - Any other value gives `MALFORMED`.
@@ -368,8 +387,10 @@ the handoff's fee share. Nothing else of the holder's native is forwarded.
 | `STANDING` with neither    | keeps no record (deposit addresses)                                                                        |
 
 A window of `uint64.max` is terminal, meaning cancelled. The ephemeral verdict
-is checked before execution and written after it. The router writes its record
-before evaluating, and any revert undoes the write.
+is checked before execution and written after it, under the executing leaf's id
+(`keccak256(0x1901 ‖ factory domain ‖ leaf)`), so leaves sharing an address keep
+separate records. The router writes its record before evaluating, and any revert
+undoes the write.
 
 ### 3.10 Counters, oracles, views
 
@@ -398,8 +419,9 @@ With `FRAME_STRICT`, after execution:
 Some limits apply:
 
 - At an ephemeral holder, native is exempt.
-- ERC721 frames count the whole collection, because outcome token ids may be
-  newly minted.
+- ERC721 frames count the committed token (§3.3).
+- The pre-execution balances the frame compares against are read only under
+  `FRAME_STRICT`.
 - ERC721 and ERC1155 approvals are not re-checked here. They are revoked
   explicitly.
 
@@ -463,7 +485,8 @@ The executor's whole lifecycle runs in its constructor, which ends in
     salt 0.
   - A constructor revert is bubbled up.
 - **`context()`** returns that data plus the factory's EIP-712 domain separator.
-- **`record()`** writes only the calling executor's own entry.
+- **`record(id, …)`** writes only the calling executor's own entries, one per
+  leaf id; `verdict(executor, id, …)` reads one.
 
 **Shared intent lock.** The factory implements `IIntentLock` (`enter`, `exit`,
 `Locked`). The router holds the factory as its `lock`. The transient slot is
@@ -488,7 +511,9 @@ The constructor is payable; its value is the keeper's messaging-fee money
 **Prologue (brick zone).** The constructor:
 
 - reads `context()` and decodes `Execution`;
-- hashes the leaf and processes the proof;
+- hashes the leaf, takes its tree node (for the default leaf, or whenever
+  `Execution.overrides` is non-empty, `IntentHash.cover` with that list) and
+  processes the proof against the node;
 - picks a branch.
 
 None of this calls a library. A bad encoding or a bad proof only fails that
@@ -499,6 +524,7 @@ caller.
 | Caller | Condition                                                                                              | Action                                                                                                                                                                              |
 | ------ | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | any    | proof invalid, or a leaf for another chain, or the default leaf (`chainId 0`) for anyone but the owner | revert `InvalidProof`                                                                                                                                                               |
+| owner  | the default leaf on a chain `Execution.overrides` lists                                                | revert `Overridden`                                                                                                                                                                 |
 | owner  | this chain's leaf and non-empty `routes[0]`                                                            | `_ownerRoute` (the executor's own): liveness, the owner's own transaction                                                                                                           |
 | owner  | otherwise (including the default leaf)                                                                 | `_refund`, no fee                                                                                                                                                                   |
 | other  | no rules, or past `deadline`                                                                           | `_returnValue`, then `_refund`, fee to the caller                                                                                                                                   |
@@ -521,11 +547,19 @@ caller.
   skipped. For a token entry, `_tryPay` sends `held − fee` to the owner first
   and pays the fee only when that transfer succeeded, or when nothing is left
   beyond the fee. An owner a token blocks therefore never pays out a fee on
-  every call. Native needs no such order: the rest rides the `selfdestruct`.
+  every call. ERC1155 follows the same order, paid in kind on the entry's id.
+  Native needs no such order: the rest rides the `selfdestruct`.
 
+- **Owner route.** `_ownerRoute` reads ERC721 ownership tolerantly, so a token
+  the owner's route burns needs no revoke and doesn't revert.
 - **Default leaf.** It makes deposits recoverable by the owner on any chain the
   tree doesn't cover. A tree without one leaves such deposits unrecoverable
-  (§9.2).
+  (§9.2). The tree's `overrides` lists the chains whose own leaf names another
+  owner; there the default leaf reverts `Overridden`, so the main owner can't
+  take funds that belong to that chain's owner. Those chains are refunded
+  through their own leaf. The list is committed in the default leaf's node, so a
+  caller can't shorten it; a list given with a chain leaf changes its node and
+  fails the proof.
 
 ---
 
@@ -841,7 +875,9 @@ anything is funded.
   others too. A small deposit of another rule's input activates that rule.
 - **The owner controls its address on every chain.** Owner arms, refunds and the
   Across depositor use the leaf's owner on its own chain. A smart-account owner
-  missing on a chain needs a per-chain owner there (the SDK's `owners`).
+  missing on a chain needs a per-chain owner there (the SDK's `owners`). The SDK
+  lists each such chain in the tree's `overrides`, so the default leaf never
+  gives the main owner that chain's deposits.
 - **A committed route needs no outcome bound.** The owner signed its bytes. The
   keeper still chooses the block.
 - **Stray tokens wait.** With no active rule the keeper can't execute, so a
@@ -946,27 +982,36 @@ Unit tests:
     refusal, statically and at runtime; a routed rule without inputs; a
     post-state comparison beside a bound.
   - `pair.t.sol`: thresholds, matching, fee candidates, one token under two
-    indices and a refund entry listed twice (`MALFORMED`), a keeper route beside
-    a committed route (`MALFORMED` under `MATCH_ALL` only), and an ERC721 floor
-    on the committed token id.
+    indices, one holding listed twice under different encodings and a refund
+    entry listed twice (`MALFORMED`), a keeper route beside a committed route
+    (`MALFORMED` under `MATCH_ALL` only), an ERC721 floor on the committed token
+    id, and a route that burns its ERC721 input.
   - `terms.t.sol`: oracle value floor, staleness, post-view floor, counters, and
     a pre-state view fixed before a committed route.
   - `handoff.t.sol`: amount, context, level, `EXACT`, a handoff minimum fixed
     before a keeper route, a keeper route bounded only by its handoff
     (`CUSTODIAL`), its floor measured before the handoff (a route keeping the
-    output reverts `PredicateFailed`), and messaging fees: the fee forwarded
-    from the context word, the owner's native never forwarded, unspent value
-    reverting, and the value returned to the caller on refund.
-  - `lifetime.t.sol`: once, scheduled, counted, unrecorded standing.
+    output reverts `PredicateFailed`), a keeper route that leaves another rule's
+    holding in place, two handoffs of one asset (`MALFORMED`), and messaging
+    fees: the fee forwarded from the context word, the owner's native never
+    forwarded, unspent value reverting, and the value returned to the caller on
+    refund.
+  - `lifetime.t.sol`: once, scheduled, counted, unrecorded standing, and two
+    leaves on one chain keeping separate records.
   - `owner.t.sol`: owner refund and route; a zero owner gets no owner arms.
-  - `refund.t.sol`: deadline refunds, refund-only chains, the default leaf,
-    proofs, two-chain trees.
+  - `refund.t.sol`: deadline refunds, refund-only chains, the default leaf and
+    its `Overridden` chains, a shortened list or a list given with a chain leaf
+    (`InvalidProof`), an ERC1155 refund fee paid in kind and an ERC721 refund
+    fee (`MALFORMED`), proofs, two-chain trees.
+- **`test/unit/concrete/wallet/keeperWallet/receive.t.sol`:** `KeeperWallet`
+  accepts single and batch ERC1155 transfers.
 - **`test/unit/fuzz/wallet/ephemeralIntentExecutor/refundNeverReverts.t.sol`:**
   the refund arm never reverts for fuzzed inputs and sweep lists, and a bad
   proof only ever reverts `InvalidProof`.
 - **`test/unit/concrete/factory/ephemeralFactory/`:** domain, init code,
   canonical encoding, empty context outside a construction, reentry, only the
-  lock's holder releasing it, records keyed by writer, address derivation.
+  lock's holder releasing it, records keyed by writer and leaf, address
+  derivation.
 - **`test/unit/concrete/router/intentRouter/`:** `EXACT` and `DRAIN` pulls,
   lifetimes, the standing-unbounded rejection (inputs or fees), attestation and
   custody refusals, signatures, window and chain, keeper exclusivity, handoff

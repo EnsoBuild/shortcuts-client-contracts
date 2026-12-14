@@ -19,6 +19,7 @@ contract EphemeralIntentExecutor {
 
     error InvalidProof();
     error NoRouter();
+    error Overridden();
 
     /// The entire lifecycle runs in the constructor: the contract never deposits runtime code, and
     /// a selfdestruct in the creating transaction deletes the account (EIP-6780), so the address
@@ -38,12 +39,20 @@ contract EphemeralIntentExecutor {
         // Hashing and proof verification can't revert and call no library, so they run before
         // branch selection without breaking the brick rules. A valid proof exists for every leaf of
         // the tree, so a bad one fails only its own caller's transaction.
+        // A default leaf's node also commits to the chains it gives way on; a list given with any
+        // other leaf fails its proof.
         bytes32 leaf = IntentHash.leaf(intent);
-        bool proven = MerkleProof.processProof(e.proof, leaf) == root;
+        bytes32 node = intent.chainId == 0 || e.overrides.length > 0 ? IntentHash.cover(leaf, e.overrides) : leaf;
+        bool proven = MerkleProof.processProof(e.proof, node) == root;
         bool local = proven && intent.chainId == block.chainid;
         bool owned = caller == intent.owner;
         if (!local && !(proven && intent.chainId == 0 && owned)) {
             revert InvalidProof();
+        }
+        // The default leaf's owner is not the owner on a chain whose own leaf names another: that
+        // chain's funds are its owner's alone.
+        if (!local && _overridden(e.overrides)) {
+            revert Overridden();
         }
 
         // A zero owner would burn native at the selfdestruct and strand every swept token.
@@ -145,6 +154,15 @@ contract EphemeralIntentExecutor {
         }
     }
 
+    function _overridden(uint256[] memory chains) private view returns (bool) {
+        for (uint256 i; i < chains.length; ++i) {
+            if (chains[i] == block.chainid) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     function _isInput(Intent memory intent, Token memory token) private pure returns (bool) {
         if (token.data.length < 32) {
             return false;
@@ -195,7 +213,7 @@ contract EphemeralIntentExecutor {
                         tokens[count++] = Token({ tokenType: TokenType.Native, data: abi.encode(value) });
                     }
                 } else if (kind == Codes.ERC721) {
-                    if (IERC721(a.token).ownerOf(a.id) == address(this)) {
+                    if (_owns(a.token, a.id)) {
                         IERC721(a.token).approve(router, a.id);
                         tokens[count++] = Token({ tokenType: TokenType.ERC721, data: abi.encode(a.token, a.id) });
                     }
@@ -221,7 +239,7 @@ contract EphemeralIntentExecutor {
         // forge-lint: disable-next-line(unused-return, arbitrary-send-eth)
         IEnsoRouter(router).routeMulti{ value: value }(tokens, data);
         // Approvals live in the token and outlive the account, so none may remain. An ERC721 that
-        // has moved can't be revoked and needs no revoke.
+        // has moved or been burned can't be revoked and needs no revoke.
         for (uint256 i; i < count; ++i) {
             Token memory t = tokens[i];
             if (t.tokenType == TokenType.ERC20) {
@@ -229,7 +247,7 @@ contract EphemeralIntentExecutor {
                 IERC20(token).forceApprove(router, 0);
             } else if (t.tokenType == TokenType.ERC721) {
                 (address token, uint256 id) = abi.decode(t.data, (address, uint256));
-                if (IERC721(token).ownerOf(id) == address(this)) {
+                if (_owns(token, id)) {
                     IERC721(token).approve(address(0), id);
                 }
             } else if (t.tokenType == TokenType.ERC1155) {
@@ -268,7 +286,13 @@ contract EphemeralIntentExecutor {
             if (held >= amount && (held == amount || _tryTransfer(a.token, owner, held - amount))) {
                 _tryTransfer(a.token, to, amount);
             }
+        } else if (a.kind == Codes.ERC1155) {
+            uint256 held = _tryRead(a.token, abi.encodeCall(IERC1155.balanceOf, (address(this), a.id)));
+            if (held >= amount && (held == amount || _tryTransfer(a.token, a.id, owner, held - amount))) {
+                _tryTransfer(a.token, a.id, to, amount);
+            }
         }
+        // An ERC721 has no fee in kind: check refuses one.
     }
 
     /// Tolerant sweep of a named asset. Native is skipped; it rides the selfdestruct.
@@ -283,10 +307,7 @@ contract EphemeralIntentExecutor {
         } else if (kind == Codes.ERC1155) {
             uint256 held = _tryRead(a.token, abi.encodeCall(IERC1155.balanceOf, (address(this), a.id)));
             if (held > 0) {
-                // forge-lint: disable-next-item(calls-loop)
-                (bool success,) =
-                    a.token.call(abi.encodeCall(IERC1155.safeTransferFrom, (address(this), to, a.id, held, "")));
-                (success); // best-effort
+                _tryTransfer(a.token, a.id, to, held);
             }
         }
     }
@@ -315,13 +336,9 @@ contract EphemeralIntentExecutor {
         } else {
             uint256 tokenId = _word(token.data, 1);
             uint256 held = _tryRead(asset, abi.encodeCall(IERC1155.balanceOf, (address(this), tokenId)));
-            if (held == 0) {
-                return;
+            if (held > 0) {
+                _tryTransfer(asset, tokenId, to, held);
             }
-            // forge-lint: disable-next-item(calls-loop)
-            (bool success,) =
-                asset.call(abi.encodeCall(IERC1155.safeTransferFrom, (address(this), to, tokenId, held, "")));
-            (success); // best-effort
         }
     }
 
@@ -358,6 +375,18 @@ contract EphemeralIntentExecutor {
         // forge-lint: disable-next-line(calls-loop)
         (success, ret) = token.call(abi.encodeCall(IERC20.transfer, (to, amount)));
         success = success && (ret.length == 0 || (ret.length >= 32 && _word(ret, 0) == 1));
+    }
+
+    /// ERC1155 safeTransferFrom, tolerant: false on any failure.
+    function _tryTransfer(address token, uint256 id, address to, uint256 amount) private returns (bool success) {
+        // forge-lint: disable-next-line(calls-loop)
+        (success,) = token.call(abi.encodeCall(IERC1155.safeTransferFrom, (address(this), to, id, amount, "")));
+    }
+
+    /// Whether this contract holds the ERC721 `id`. False for a token that doesn't exist, such as one
+    /// a route burned: ownerOf reverts for those.
+    function _owns(address token, uint256 id) private view returns (bool) {
+        return _tryRead(token, abi.encodeCall(IERC721.ownerOf, (id))) == uint256(uint160(address(this)));
     }
 
     function _word(bytes memory data, uint256 index) private pure returns (uint256 word) {

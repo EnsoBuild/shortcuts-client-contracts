@@ -19,6 +19,18 @@ import { MockERC20 } from "../../../../mocks/MockERC20.sol";
 import { MockERC721 } from "../../../../mocks/MockERC721.sol";
 import { EphemeralIntentExecutor_Unit_Concrete_Test } from "./EphemeralIntentExecutor.t.sol";
 
+/// Redeems an ERC721 input by burning it.
+contract BurningRouter {
+    uint256 public calls;
+
+    function routeSingle(Token calldata tokenIn, bytes calldata) external payable returns (bytes memory) {
+        (address token, uint256 id) = abi.decode(tokenIn.data, (address, uint256));
+        MockERC721(token).burn(id);
+        ++calls;
+        return "";
+    }
+}
+
 /// Rules that need two inputs at once, like a deposit into a liquidity pool: the rule runs only
 /// when both are present, and its route receives both.
 contract EphemeralIntentExecutor_Pair_Test is EphemeralIntentExecutor_Unit_Concrete_Test {
@@ -118,6 +130,24 @@ contract EphemeralIntentExecutor_Pair_Test is EphemeralIntentExecutor_Unit_Concr
         Constraints memory c = _pairConstraints();
         c.rules[0].inputs[1].asset = 0;
         assertEq(IntentEvaluator.check(_intent(c, s_user, s_keeper)), IntentEvaluator.MALFORMED, "status");
+    }
+
+    /// Assets compare by the holding they read: one balance can't be listed twice under ERC20 and
+    /// POSITION, with an id on a fungible token, or as native with a token or id.
+    function test_OneHoldingListedTwice_IsMalformed() external {
+        Constraints memory c = _pairConstraints();
+        c.assets[1] = Asset({ kind: Codes.POSITION, chainId: block.chainid, token: address(s_tokenIn), id: 0 });
+        assertEq(IntentEvaluator.check(_intent(c, s_user, s_keeper)), IntentEvaluator.MALFORMED, "ERC20 and POSITION");
+        c.assets[1] = Asset({ kind: Codes.ERC20, chainId: 0, token: address(s_tokenIn), id: 5 });
+        assertEq(IntentEvaluator.check(_intent(c, s_user, s_keeper)), IntentEvaluator.MALFORMED, "an ERC20 with an id");
+        c.assets[0] = _native();
+        c.assets[1] = Asset({ kind: Codes.NATIVE, chainId: block.chainid, token: address(1), id: 3 });
+        assertEq(IntentEvaluator.check(_intent(c, s_user, s_keeper)), IntentEvaluator.MALFORMED, "native twice");
+
+        MockERC721 nft = new MockERC721("NFT", "NFT");
+        c.assets[0] = Asset({ kind: Codes.ERC721, chainId: block.chainid, token: address(nft), id: 1 });
+        c.assets[1] = Asset({ kind: Codes.ERC721, chainId: block.chainid, token: address(nft), id: 2 });
+        assertEq(IntentEvaluator.check(_intent(c, s_user, s_keeper)), IntentEvaluator.OK, "two ids of a collection");
     }
 
     /// Under ALL matching two rules may not consume the same asset; under FIRST only one runs.
@@ -307,6 +337,29 @@ contract EphemeralIntentExecutor_Pair_Test is EphemeralIntentExecutor_Unit_Concr
         vm.prank(s_stranger);
         nft.transferFrom(s_stranger, s_user, 7);
         _run(s_keeper, root, _execution(intent));
+    }
+
+    /// A route that burns its ERC721 input, as a position redemption does, completes: the approval
+    /// cleanup and the frame count a burned token as gone, without reading a reverting ownerOf.
+    function test_RouteBurnsTheErc721Input() external {
+        MockERC721 nft = new MockERC721("NFT", "NFT");
+        BurningRouter router = new BurningRouter();
+        Constraints memory c = _constraints(address(router));
+        c.assets = new Asset[](1);
+        c.assets[0] = Asset({ kind: Codes.ERC721, chainId: block.chainid, token: address(nft), id: 7 });
+        c.rules = new Rule[](1);
+        c.rules[0] = _rule(_input(0, 1), new uint16[](0), NONE, NONE, Codes.DRAIN);
+        c.rules[0].routing = Codes.ROUTE_COMMITTED;
+        c.rules[0].route = hex"c0ffee";
+        Intent memory intent = _intent(c, s_user, s_keeper);
+        assertEq(IntentEvaluator.check(intent), IntentEvaluator.OK, "status");
+        bytes32 root = _root(intent);
+        nft.mint(s_factory.getAddress(root), 7);
+
+        _run(s_keeper, root, _execution(intent));
+        assertEq(router.calls(), 1, "routed");
+        vm.expectRevert();
+        nft.ownerOf(7); // burned
     }
 
     function _append(Rule[] memory rules, Rule memory rule) internal pure returns (Rule[] memory out) {

@@ -243,6 +243,68 @@ contract EphemeralIntentExecutor_Handoff_Test is EphemeralIntentExecutor_Unit_Co
         assertEq(s_tokenOut.balanceOf(holder), 0, "drained");
     }
 
+    /// A route's OUTPUT handoff takes what its own route left, never what another active rule consumes
+    /// of the same token: here a second rule hands over tokenOut already held at the address.
+    function test_KeeperRoute_LeavesAnotherRulesHolding() external {
+        Intent memory intent = _swapThenBridge(190 ether);
+        Constraints memory c = intent.constraints;
+        Term[] memory terms = new Term[](7);
+        for (uint256 i; i < 6; ++i) {
+            terms[i] = c.terms[i];
+        }
+        terms[6] = _term(Codes.OP_CONSUMED, 1, 0, 0);
+        c.terms = terms;
+        Handoff[] memory handoffs = new Handoff[](2);
+        handoffs[0] = c.handoffs[0];
+        handoffs[1] = c.handoffs[0];
+        handoffs[1].recipient = s_stranger;
+        handoffs[1].minAmount = 6;
+        c.handoffs = handoffs;
+        Predicate[] memory predicates = new Predicate[](3);
+        predicates[0] = c.predicates[0];
+        predicates[1] = c.predicates[1];
+        predicates[2] = _pred(Codes.CMP_ACCEPTED, 1, 0);
+        c.predicates = predicates;
+        Rule[] memory rules = new Rule[](2);
+        rules[0] = c.rules[0];
+        rules[1] = _rule(_input(1, 1 ether), _one(2), NONE, NONE, Codes.DRAIN);
+        rules[1].routing = Codes.ROUTE_NONE;
+        c.rules = rules;
+        assertEq(IntentEvaluator.check(intent), IntentEvaluator.OK, "status");
+
+        bytes32 root = _root(intent);
+        address holder = _fund(root, DEPOSIT);
+        s_tokenOut.mint(holder, 30 ether); // the second rule's input
+        s_router.addOut(address(s_tokenOut), 200 ether, holder);
+
+        _run(s_keeper, root, _withRoute(_execution(intent), hex"c0ffee"));
+        assertEq(s_tokenOut.balanceOf(address(s_guardian)), 230 ether, "both handed");
+        assertEq(s_guardian.lastAmount(), 30 ether, "the second rule hands its own holding");
+        assertEq(s_guardian.lastObligation().recipient, s_stranger, "to its own recipient");
+    }
+
+    /// Every handoff of an active rule runs, whatever its group, and takes its input whole: a rule
+    /// may hand an asset to one handoff only, though it may name that handoff in several groups.
+    function test_TwoHandoffsOfOneAsset_IsMalformed() external view {
+        Intent memory intent = _bridgeIntent();
+        Constraints memory c = intent.constraints;
+        Handoff[] memory handoffs = new Handoff[](2);
+        handoffs[0] = c.handoffs[0];
+        handoffs[1] = c.handoffs[0];
+        handoffs[1].method = keccak256("across");
+        c.handoffs = handoffs;
+        Predicate[] memory predicates = new Predicate[](2);
+        predicates[0] = c.predicates[0];
+        predicates[1] = _pred(Codes.CMP_ACCEPTED, 1, 0);
+        predicates[1].group = 1;
+        c.predicates = predicates;
+        c.rules[0].then = _two(0, 1);
+        assertEq(IntentEvaluator.check(intent), IntentEvaluator.MALFORMED, "two handoffs of one asset");
+
+        c.predicates[1].lhs = 0;
+        assertEq(IntentEvaluator.check(intent), IntentEvaluator.OK, "one handoff in two groups");
+    }
+
     /// A keeper-routed swap of tokenIn into tokenOut, handed to the guardian for any method. With a
     /// positive `floor`, the rule also bounds what the route left at the holder.
     ///   terms: 0 CONST 1, 1 NOW, 2 CONST window, 3 ADD(1, 2), 4 DELTA(tokenOut, holder), 5 CONST floor

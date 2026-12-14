@@ -8,6 +8,7 @@ import { Intent, Lifetime } from "./IIntent.sol";
 struct Execution {
     Intent intent; // this chain's leaf, or the default leaf
     bytes32[] proof; // Merkle proof of the leaf against the root
+    uint256[] overrides; // default leaf only: the chains it gives way on, committed in its tree node
     address router; // used only when the leaf's constraints name no router
     bytes[] routes; // keeper bytes per rule; the owner route arm runs routes[0]
     bytes[] contexts; // guardian context per handoff; first word: its share of msg.value
@@ -25,7 +26,16 @@ interface IEphemeralFactory {
     /// @return execution abi.encode(Execution) of the call being executed
     function context() external view returns (bytes memory execution, address sender, bytes32 domain);
 
-    function record(Lifetime calldata lifetime, uint64 start) external returns (uint8 verdict);
+    /// @param id the leaf's intent id: one record per leaf
+    function record(bytes32 id, Lifetime calldata lifetime, uint64 start) external returns (uint8 verdict);
 
-    function verdict(address executor, Lifetime calldata lifetime, uint64 start) external view returns (uint8);
+    function verdict(
+        address executor,
+        bytes32 id,
+        Lifetime calldata lifetime,
+        uint64 start
+    )
+        external
+        view
+        returns (uint8);
 }

@@ -13,6 +13,7 @@ import {
     Input,
     Intent,
     Predicate,
+    Refund,
     Rule,
     Source,
     Term,
@@ -94,7 +95,8 @@ library IntentEvaluator {
         uint256[] deltaPre; // per term: pre balance for DELTA terms
         bool postPhase;
         bool[] accepted; // per handoff
-        uint256[] framePre; // per asset: holder balance before execution
+        uint256[] framePre; // per asset: holder balance before execution, read under the strict frame
+        uint256[][] output; // per routed rule, per asset it hands off: what its route left
         uint256[] fees; // per rule: fee paid
         uint16[] feeAsset; // per rule: the candidate paid; Codes.NONE when none
         address router;
@@ -136,7 +138,12 @@ library IntentEvaluator {
             return MALFORMED; // asset, view and handoff sets are tracked as bitmasks
         }
         for (uint256 i; i < c.refunds.length; ++i) {
-            if (c.refunds[i].asset >= c.assets.length) {
+            Refund memory refund = c.refunds[i];
+            if (refund.asset >= c.assets.length) {
+                return MALFORMED;
+            }
+            // One token can't pay a fee in kind and be returned as well.
+            if (c.assets[refund.asset].kind == Codes.ERC721 && refund.fee > 0) {
                 return MALFORMED;
             }
         }
@@ -163,8 +170,9 @@ library IntentEvaluator {
 
     /// Assets are of a known kind, and assets and refund entries are each listed once. What a rule
     /// consumes is keyed on the asset's index, so one token under two indices would enter two rules
-    /// under ALL matching, and a refund entry listed twice would pay its fee twice. Asset chain 0 is
-    /// the leaf's own chain.
+    /// under ALL matching, and a refund entry listed twice would pay its fee twice. Assets compare by
+    /// the holding they read: ERC20 and POSITION read one balance, an id counts only for ERC721 and
+    /// ERC1155, and native has neither token nor id. Asset chain 0 is the leaf's own chain.
     function _unique(Constraints memory c, uint256 chainId) private pure returns (bool) {
         for (uint256 i; i < c.assets.length; ++i) {
             Asset memory a = c.assets[i];
@@ -172,11 +180,7 @@ library IntentEvaluator {
                 return false;
             }
             for (uint256 j; j < i; ++j) {
-                Asset memory b = c.assets[j];
-                if (
-                    a.kind == b.kind && a.token == b.token && a.id == b.id
-                        && (a.chainId == 0 ? chainId : a.chainId) == (b.chainId == 0 ? chainId : b.chainId)
-                ) {
+                if (_holding(c.assets[j], chainId) == _holding(a, chainId)) {
                     return false;
                 }
             }
@@ -189,6 +193,14 @@ library IntentEvaluator {
             }
         }
         return true;
+    }
+
+    /// What an asset reads, as a key: two assets with one key read the same holding.
+    function _holding(Asset memory a, uint256 chainId) private pure returns (bytes32) {
+        uint8 kind = a.kind == Codes.POSITION ? Codes.ERC20 : a.kind;
+        address token = kind == Codes.NATIVE ? address(0) : a.token;
+        uint256 id = kind == Codes.ERC721 || kind == Codes.ERC1155 ? a.id : 0;
+        return keccak256(abi.encode(kind, a.chainId == 0 ? chainId : a.chainId, token, id));
     }
 
     /// A rule's inputs: valid assets and price sources, and a threshold within them.
@@ -424,8 +436,16 @@ library IntentEvaluator {
                     if (handed & bit != 0) {
                         return MALFORMED;
                     }
+                    // Every handoff of an active rule runs, whatever its group, and each takes its
+                    // input whole: two handoffs of one asset would hand it over twice.
+                    if (hands & bit == 0) {
+                        uint256 input = uint256(1) << c.handoffs[p.lhs].input;
+                        if (moved & input != 0) {
+                            return MALFORMED;
+                        }
+                        moved |= input;
+                    }
                     hands |= bit;
-                    moved |= uint256(1) << c.handoffs[p.lhs].input;
                 } else if (p.cmp <= Codes.CMP_EQ) {
                     uint256 mask = post[p.lhs] | post[p.rhs];
                     if (measured & mask != 0) {
@@ -512,8 +532,8 @@ library IntentEvaluator {
         }
         bool recorded = run.records != address(0) && IntentRecord.needed(intent.constraints.lifetime);
         if (recorded) {
-            uint8 verdict =
-                IEphemeralFactory(run.records).verdict(address(this), intent.constraints.lifetime, intent.start);
+            uint8 verdict = IEphemeralFactory(run.records)
+                .verdict(address(this), run.id, intent.constraints.lifetime, intent.start);
             if (verdict == IntentRecord.EXHAUSTED) {
                 return EXHAUSTED;
             }
@@ -528,7 +548,7 @@ library IntentEvaluator {
             // ALLOWED: the verdict above is from this call, only this executor writes its record, and
             // the factory is not reentrant.
             // forge-lint: disable-next-line(unused-return)
-            IEphemeralFactory(run.records).record(intent.constraints.lifetime, intent.start);
+            IEphemeralFactory(run.records).record(run.id, intent.constraints.lifetime, intent.start);
         }
     }
 
@@ -580,6 +600,7 @@ library IntentEvaluator {
         s.deltaPre = new uint256[](terms);
         s.accepted = new bool[](c.handoffs.length);
         s.framePre = new uint256[](c.assets.length);
+        s.output = new uint256[][](c.rules.length);
         s.fees = new uint256[](c.rules.length);
         s.feeAsset = new uint16[](c.rules.length);
         uint256 maxGrants = n + c.handoffs.length;
@@ -610,7 +631,7 @@ library IntentEvaluator {
                 if (read & (uint256(1) << asset) == 0) {
                     read |= uint256(1) << asset;
                     // Cached for DRAIN, which consumes exactly this pre-state holding.
-                    s.held[asset] = _held(c.assets[asset], run.holder);
+                    s.held[asset] = _balanceOf(c.assets[asset], run.holder);
                 }
             }
         }
@@ -620,11 +641,11 @@ library IntentEvaluator {
                 s.deltaPre[i] = _balanceOf(c.assets[t.a], _account(c, run, t.b));
             }
         }
-        // Read under either frame: an OUTPUT handoff after a route leaves what was held and not
-        // consumed.
-        for (uint256 i; i < c.assets.length; ++i) {
-            if (_local(c.assets[i])) {
-                s.framePre[i] = _balanceOf(c.assets[i], run.holder);
+        if (c.frame == Codes.FRAME_STRICT) {
+            for (uint256 i; i < c.assets.length; ++i) {
+                if (_local(c.assets[i])) {
+                    s.framePre[i] = _balanceOf(c.assets[i], run.holder);
+                }
             }
         }
     }
@@ -782,7 +803,7 @@ library IntentEvaluator {
                     }
                     s.feeAsset[r] = candidate.asset;
                     s.fees[r] = amount;
-                    _send(c.assets[candidate.asset], run, run.caller, amount);
+                    _move(c.assets[candidate.asset], run.pull ? run.holder : address(this), run.caller, amount);
                 }
                 break;
             }
@@ -806,6 +827,9 @@ library IntentEvaluator {
             if (router == address(0)) {
                 revert NoRouter();
             }
+            // At an intent address, what the route leaves of each asset the rule hands off: its
+            // balance change over the route call, plus what the route was given of it.
+            uint256[] memory base = run.pull ? new uint256[](0) : _measure(c, s, r, new uint256[](0));
             for (uint256 i; i < tokens.length; ++i) {
                 if (tokens[i].tokenType != TokenType.Native) {
                     _grantToken(tokens[i], router, s);
@@ -824,6 +848,45 @@ library IntentEvaluator {
                     _revokeToken(tokens[i], router);
                 }
             }
+            if (!run.pull) {
+                s.output[r] = _measure(c, s, r, base);
+            }
+        }
+    }
+
+    /// Per asset the rule hands off, the holder's balance above a floor. Before the route, with no
+    /// base, the floor is what the route is given of the asset; after it, the floor is that base, so
+    /// the result is what the route left.
+    function _measure(
+        Constraints memory c,
+        State memory s,
+        uint256 r,
+        uint256[] memory base
+    )
+        private
+        view
+        returns (uint256[] memory out)
+    {
+        Rule memory rule = c.rules[r];
+        out = new uint256[](c.assets.length);
+        for (uint256 j; j < rule.then.length; ++j) {
+            Predicate memory p = c.predicates[rule.then[j]];
+            if (p.cmp != Codes.CMP_ACCEPTED) {
+                continue;
+            }
+            uint16 asset = c.handoffs[p.lhs].input;
+            uint256 balance = _balanceOf(c.assets[asset], address(this));
+            uint256 floor =
+                base.length > 0 ? base[asset] : s.present[asset] && _isRuleInput(rule, asset) ? _moved(s, r, asset) : 0;
+            out[asset] = balance > floor ? balance - floor : 0;
+        }
+    }
+
+    /// What rule `r` moves of an asset: what it consumes, less its fee in the same asset.
+    function _moved(State memory s, uint256 r, uint16 asset) private pure returns (uint256 amount) {
+        amount = s.consumed[asset];
+        if (s.feeAsset[r] == asset) {
+            amount = amount > s.fees[r] ? amount - s.fees[r] : 0;
         }
     }
 
@@ -847,15 +910,12 @@ library IntentEvaluator {
                 continue;
             }
             Asset memory a = c.assets[assetIndex];
-            uint256 amount = s.consumed[assetIndex];
-            if (s.feeAsset[r] == assetIndex) {
-                amount = amount > s.fees[r] ? amount - s.fees[r] : 0;
-            }
+            uint256 amount = _moved(s, r, assetIndex);
             if (amount == 0) {
                 continue;
             }
             if (run.pull) {
-                _pull(a, run.holder, amount);
+                _move(a, run.holder, address(this), amount);
             }
             if (a.kind == Codes.NATIVE) {
                 value = amount;
@@ -892,20 +952,19 @@ library IntentEvaluator {
         }
         Asset memory input = c.assets[h.input];
         // OUTPUT hands over what the rule moved: what a rule without a route consumes, less its fee;
-        // after a route, what the route left, which is the executing contract's balance less what
-        // an intent address held before that no active rule consumes (that stays). The router
-        // holds no one's funds, so its whole balance is the route's output. BALANCE hands over
-        // the executing contract's whole balance of the asset. (A rule without inputs that pays
-        // its fee in the handed asset makes the OUTPUT subtraction underflow and revert.)
+        // otherwise what this rule's own route left of the asset at an intent address, measured
+        // over its route call, so another rule's holding is never taken. The router holds no one's
+        // funds, so its whole balance is the route's output. BALANCE hands over the executing
+        // contract's whole balance of the asset.
         (bool direct, uint256 amount) = _directAmount(c, run, s, h.input, r);
         if (direct && run.pull && amount > 0) {
-            _pull(input, run.holder, amount);
+            _move(input, run.holder, address(this), amount);
         }
         if (!direct || h.mode == Codes.HANDOFF_BALANCE) {
-            amount = _balanceOf(input, address(this));
             if (h.mode == Codes.HANDOFF_OUTPUT && !run.pull) {
-                // What the rules consume never exceeds what was held, and nothing takes the rest.
-                amount -= s.framePre[h.input] - s.consumed[h.input];
+                amount = s.output[r].length > 0 ? s.output[r][h.input] : 0;
+            } else {
+                amount = _balanceOf(input, address(this));
             }
         }
         Obligation memory obligation = Obligation({
@@ -966,10 +1025,7 @@ library IntentEvaluator {
         Rule memory rule = c.rules[r];
         direct = _ruleData(rule, run, r).length == 0 && s.present[assetIndex] && _isRuleInput(rule, assetIndex);
         if (direct) {
-            amount = s.consumed[assetIndex];
-            if (s.feeAsset[r] == assetIndex) {
-                amount = amount > s.fees[r] ? amount - s.fees[r] : 0;
-            }
+            amount = _moved(s, r, assetIndex);
         }
     }
 
@@ -1293,27 +1349,51 @@ library IntentEvaluator {
         return a.chainId == block.chainid || a.chainId == 0;
     }
 
-    /// Input presence: ERC721 counts the committed id, every other kind its balance.
-    function _held(Asset memory a, address account) private view returns (uint256) {
-        if (a.kind == Codes.ERC721) {
-            return IERC721(a.token).ownerOf(a.id) == account ? 1 : 0;
-        }
-        return _balanceOf(a, account);
-    }
-
-    /// Balances for terms and the frame: ERC721 counts the collection, as outcomes may be freshly
-    /// minted ids that can't be named in advance.
+    /// Holdings for input presence, terms and the frame: ERC721 counts the committed id, every
+    /// other kind its balance.
     function _balanceOf(Asset memory a, address account) private view returns (uint256) {
         uint8 kind = a.kind;
         if (kind == Codes.NATIVE) {
             return account == address(this) ? account.balance - _reserved() : account.balance;
-        } else if (kind == Codes.ERC1155) {
-            return IERC1155(a.token).balanceOf(account, a.id);
         } else if (kind == Codes.ERC721) {
             // The committed token, not the collection: 1 when `account` holds it.
-            return IERC721(a.token).ownerOf(a.id) == account ? 1 : 0;
+            return _ownerOf(a.token, a.id) == account ? 1 : 0;
         }
-        return IERC20(a.token).balanceOf(account);
+        // ERC1155's balanceOf(account, id), or ERC20's balanceOf(account); a failed or short read
+        // reverts with what the token returned.
+        bool multi = kind == Codes.ERC1155;
+        bytes4 selector = multi ? IERC1155.balanceOf.selector : IERC20.balanceOf.selector;
+        address token = a.token;
+        uint256 id = a.id;
+        uint256 held;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, selector)
+            mstore(add(ptr, 4), account)
+            mstore(add(ptr, 36), id)
+            let success := staticcall(gas(), token, ptr, add(36, mul(multi, 32)), 0, 32)
+            if iszero(and(success, gt(returndatasize(), 31))) {
+                returndatacopy(ptr, 0, returndatasize())
+                revert(ptr, returndatasize())
+            }
+            held := mload(0)
+        }
+        return held;
+    }
+
+    /// The ERC721 token's owner; zero for a token that doesn't exist, such as one a route burned,
+    /// for which ownerOf reverts.
+    function _ownerOf(address token, uint256 id) private view returns (address owner) {
+        bytes4 selector = IERC721.ownerOf.selector;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, selector)
+            mstore(add(ptr, 4), id)
+            let success := staticcall(gas(), token, ptr, 36, 0, 32)
+            if and(success, gt(returndatasize(), 31)) {
+                owner := and(mload(0), 0xffffffffffffffffffffffffffffffffffffffff)
+            }
+        }
     }
 
     function _reserve(uint256 amount) private {
@@ -1342,10 +1422,12 @@ library IntentEvaluator {
         return Token({ tokenType: TokenType.ERC20, data: abi.encode(a.token, amount) });
     }
 
-    function _send(Asset memory a, Run memory run, address to, uint256 amount) private {
+    /// Moves an asset from this contract, or from a wallet that approved it, to `to`.
+    function _move(Asset memory a, address from, address to, uint256 amount) private {
         uint8 kind = a.kind;
+        bool own = from == address(this);
         if (kind == Codes.NATIVE) {
-            if (run.pull) {
+            if (!own) {
                 revert UnsupportedAsset(0); // nothing native can be pulled from a wallet
             }
             (bool ok,) = to.call{ value: amount }("");
@@ -1353,26 +1435,13 @@ library IntentEvaluator {
                 revert NotExecutable();
             }
         } else if (kind == Codes.ERC721) {
-            IERC721(a.token).transferFrom(run.pull ? run.holder : address(this), to, a.id);
+            IERC721(a.token).transferFrom(from, to, a.id);
         } else if (kind == Codes.ERC1155) {
-            IERC1155(a.token).safeTransferFrom(run.pull ? run.holder : address(this), to, a.id, amount, "");
-        } else if (run.pull) {
-            IERC20(a.token).safeTransferFrom(run.holder, to, amount);
-        } else {
+            IERC1155(a.token).safeTransferFrom(from, to, a.id, amount, "");
+        } else if (own) {
             IERC20(a.token).safeTransfer(to, amount);
-        }
-    }
-
-    function _pull(Asset memory a, address from, uint256 amount) private {
-        uint8 kind = a.kind;
-        if (kind == Codes.NATIVE) {
-            revert UnsupportedAsset(0);
-        } else if (kind == Codes.ERC721) {
-            IERC721(a.token).transferFrom(from, address(this), a.id);
-        } else if (kind == Codes.ERC1155) {
-            IERC1155(a.token).safeTransferFrom(from, address(this), a.id, amount, "");
         } else {
-            IERC20(a.token).safeTransferFrom(from, address(this), amount);
+            IERC20(a.token).safeTransferFrom(from, to, amount);
         }
     }
 
@@ -1396,7 +1465,7 @@ library IntentEvaluator {
     }
 
     /// Revoke after the call. Approvals live in the token and outlive the account, so none may
-    /// remain; an ERC721 that has moved can't be revoked and needs no revoke.
+    /// remain; an ERC721 that has moved or been burned can't be revoked and needs no revoke.
     function _revokeToken(Token memory token, address spender) private {
         TokenType kind = token.tokenType;
         if (kind == TokenType.ERC20) {
@@ -1404,7 +1473,7 @@ library IntentEvaluator {
             IERC20(erc20).forceApprove(spender, 0);
         } else if (kind == TokenType.ERC721) {
             (address erc721, uint256 id) = abi.decode(token.data, (address, uint256));
-            if (IERC721(erc721).ownerOf(id) == address(this)) {
+            if (_ownerOf(erc721, id) == address(this)) {
                 IERC721(erc721).approve(address(0), id);
             }
         } else if (kind == TokenType.ERC1155) {

@@ -25,9 +25,10 @@ contract EphemeralFactory is IEphemeralFactory, IIntentLock, EIP712 {
     /// The intent lock's holder, shared with the IntentRouter through enter and exit.
     bytes32 private constant LOCK_SLOT = keccak256("enso.intent.lock");
 
-    /// @notice Execution records per executor. An executor's address is unique to its root, and
-    ///         only that executor can write its own entry, so no other authorization is needed.
-    mapping(address executor => uint256 record) public records;
+    /// @notice Execution records per executor and leaf. An executor's address is unique to its root,
+    ///         and only that executor can write its own entries, so no other authorization is
+    ///         needed. Keyed by leaf, so the leaves of one chain keep separate lifetimes.
+    mapping(address executor => mapping(bytes32 id => uint256 record)) public records;
 
     constructor() EIP712("EphemeralFactory", "2") { }
 
@@ -99,22 +100,27 @@ contract EphemeralFactory is IEphemeralFactory, IIntentLock, EIP712 {
         domain = _domainSeparatorV4();
     }
 
-    /// @notice Check and write the calling executor's record for one execution.
-    function record(Lifetime calldata lifetime, uint64 start) external returns (uint8 verdict_) {
+    /// @notice Check and write the calling executor's record of leaf `id` for one execution.
+    function record(bytes32 id, Lifetime calldata lifetime, uint64 start) external returns (uint8 verdict_) {
         uint256 updated;
-        (verdict_, updated) = IntentRecord.next(lifetime, start, records[msg.sender]);
+        (verdict_, updated) = IntentRecord.next(lifetime, start, records[msg.sender][id]);
         if (verdict_ == IntentRecord.ALLOWED) {
-            records[msg.sender] = updated;
+            records[msg.sender][id] = updated;
         }
     }
 
-    /// @notice What `record` would return for `executor`, without writing.
-    function verdict(address executor, Lifetime calldata lifetime, uint64 start)
+    /// @notice What `record` would return for `executor` and leaf `id`, without writing.
+    function verdict(
+        address executor,
+        bytes32 id,
+        Lifetime calldata lifetime,
+        uint64 start
+    )
         external
         view
         returns (uint8 verdict_)
     {
-        (verdict_,) = IntentRecord.next(lifetime, start, records[executor]);
+        (verdict_,) = IntentRecord.next(lifetime, start, records[executor][id]);
     }
 
     function _initCode(bytes32 root) private pure returns (bytes memory) {

@@ -6,7 +6,7 @@ import { Codes, Constraints, Intent, Lifetime } from "../../../../../src/interfa
 import { IntentEvaluator } from "../../../../../src/libraries/IntentEvaluator.sol";
 import { EphemeralIntentExecutor_Unit_Concrete_Test } from "./EphemeralIntentExecutor.t.sol";
 
-/// Execution records live in the factory, keyed by the executor's own address.
+/// Execution records live in the factory, keyed by the executor's own address and the leaf.
 contract EphemeralIntentExecutor_Lifetime_Test is EphemeralIntentExecutor_Unit_Concrete_Test {
     uint256 internal constant DEPOSIT = 100 ether;
 
@@ -72,6 +72,28 @@ contract EphemeralIntentExecutor_Lifetime_Test is EphemeralIntentExecutor_Unit_C
         Intent memory intent = _swapIntent(Lifetime({ kind: Codes.STANDING, interval: 0, count: 0 }));
         bytes32 root = _root(intent);
         _run(s_keeper, root, _deposit(root, intent));
-        assertEq(s_factory.records(s_factory.getAddress(root)), 0, "deposit addresses need no record");
+        assertEq(s_factory.records(s_factory.getAddress(root), _id(intent)), 0, "deposit addresses need no record");
+    }
+
+    /// Two leaves on one chain keep their own records: one leaf's window never holds back the other.
+    function test_LeavesOnOneChain_KeepSeparateRecords() external {
+        Intent memory daily = _swapIntent(Lifetime({ kind: Codes.STANDING, interval: 1 days, count: 0 }));
+        Intent memory yearly = _swapIntent(Lifetime({ kind: Codes.STANDING, interval: 365 days, count: 0 }));
+        yearly.nonce = 1;
+        (bytes32 root, bytes32[] memory proofDaily, bytes32[] memory proofYearly) = _pair(daily, yearly);
+
+        vm.warp(daily.start + 3 days); // the daily leaf is in window 4, the yearly in window 1
+        Execution memory e = _deposit(root, daily);
+        e.proof = proofDaily;
+        _run(s_keeper, root, e);
+
+        vm.roll(block.number + 1);
+        e = _deposit(root, yearly);
+        e.proof = proofYearly;
+        _run(s_keeper, root, e);
+
+        assertEq(s_tokenOut.balanceOf(s_user), 400 ether, "both leaves executed");
+        address at = s_factory.getAddress(root);
+        assertTrue(s_factory.records(at, _id(daily)) != s_factory.records(at, _id(yearly)), "separate records");
     }
 }

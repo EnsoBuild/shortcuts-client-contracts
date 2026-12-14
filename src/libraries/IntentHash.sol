@@ -138,6 +138,13 @@ library IntentHash {
         return keccak256(bytes.concat(keccak256(abi.encode(intent))));
     }
 
+    /// @notice The tree node of a default leaf: its leaf with the chains it gives way on, those
+    ///         whose own leaf names another owner. Hashed twice, as a leaf is: the inner preimage is
+    ///         64 bytes, the size of an internal node's.
+    function cover(bytes32 leaf_, uint256[] memory overrides) internal pure returns (bytes32) {
+        return keccak256(bytes.concat(keccak256(abi.encode(leaf_, keccak256(abi.encodePacked(overrides))))));
+    }
+
     function _constraints(Constraints calldata c) private pure returns (bytes32) {
         // Two encodes: a single abi.encode of every field exceeds the stack.
         bytes memory head = abi.encode(
