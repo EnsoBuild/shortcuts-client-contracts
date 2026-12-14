@@ -32,19 +32,21 @@ contract BridgeGuardian is IIntentGuardian {
     /// Permit2, at its canonical address on every chain this guardian runs on.
     ISignatureTransfer public constant PERMIT2 = ISignatureTransfer(0x000000000022D473030F116dDEE9F6B43aC78BA3);
 
-    /// The Permit2 witness of a subsidy: the Across deposit the fee pays for.
+    /// The Permit2 witness of a subsidy: the Across deposit the fee pays for. The recipient and output
+    /// are the 32-byte words Across takes (an EVM address left-padded).
     bytes32 public constant DEPOSIT_TYPEHASH = keccak256(
-        "Deposit(address caller,bytes32 intentHash,address refund,address recipient,uint256 chainId,address output,uint256 minAmount,uint256 outputAmount,uint32 fillDeadline)"
+        "Deposit(address caller,bytes32 intentHash,address refund,bytes32 recipient,uint256 chainId,bytes32 output,uint256 minAmount,uint256 outputAmount,uint32 fillDeadline)"
     );
     string internal constant DEPOSIT_WITNESS =
-        "Deposit witness)Deposit(address caller,bytes32 intentHash,address refund,address recipient,uint256 chainId,address output,uint256 minAmount,uint256 outputAmount,uint32 fillDeadline)TokenPermissions(address token,uint256 amount)";
+        "Deposit witness)Deposit(address caller,bytes32 intentHash,address refund,bytes32 recipient,uint256 chainId,bytes32 output,uint256 minAmount,uint256 outputAmount,uint32 fillDeadline)TokenPermissions(address token,uint256 amount)";
 
-    /// The Permit2 witness of a subsidy: the CCTP burn the fee pays for.
+    /// The Permit2 witness of a subsidy: the CCTP burn the fee pays for. The recipient is CCTP's
+    /// 32-byte mint recipient.
     bytes32 public constant BURN_TYPEHASH = keccak256(
-        "Burn(address caller,bytes32 intentHash,address recipient,uint256 chainId,uint256 minAmount,uint256 maxFee,uint32 minFinalityThreshold)"
+        "Burn(address caller,bytes32 intentHash,bytes32 recipient,uint256 chainId,uint256 minAmount,uint256 maxFee,uint32 minFinalityThreshold)"
     );
     string internal constant BURN_WITNESS =
-        "Burn witness)Burn(address caller,bytes32 intentHash,address recipient,uint256 chainId,uint256 minAmount,uint256 maxFee,uint32 minFinalityThreshold)TokenPermissions(address token,uint256 amount)";
+        "Burn witness)Burn(address caller,bytes32 intentHash,bytes32 recipient,uint256 chainId,uint256 minAmount,uint256 maxFee,uint32 minFinalityThreshold)TokenPermissions(address token,uint256 amount)";
 
     /// A top-up for a handoff: `fee` of the input token, pulled from `payer` through Permit2 with
     /// `payer`'s signature over the bridge call it pays for (a Deposit for Across, a Burn for CCTP).
@@ -61,29 +63,37 @@ contract BridgeGuardian is IIntentGuardian {
         bytes signature;
     }
 
-    /// A CCTP destination: its Circle domain and the native USDC delivered there.
+    /// A CCTP destination, by Enso chain id: its Circle domain and the native USDC delivered there,
+    /// as the 32-byte word CCTP names it by (an EVM address left-padded, a Solana mint as is).
     struct CctpDestination {
         uint256 chainId;
         uint32 domain;
-        address usdc;
+        bytes32 usdc;
     }
 
     struct Domain {
         uint32 domain;
-        address usdc;
+        bytes32 usdc;
     }
 
-    /// A Relay chain: its Relay chain slug, and the contract Relay's solvers fill and refund through
-    /// there (the `fillContract` of an order's extraData).
+    /// An Across destination, by Enso chain id, and Across's own id for the chain: the same for an
+    /// EVM chain, its own number for one that isn't (Solana's is 34268394551451).
+    struct AcrossChain {
+        uint256 chainId;
+        uint256 id;
+    }
+
+    /// A Relay chain, by Enso chain id: its Relay chain slug, and the extraData Relay's orders carry
+    /// there: `abi.encode(fillContract)` on an EVM chain, empty on Solana and Bitcoin.
     struct RelayChain {
         uint256 chainId;
         string slug;
-        address fill;
+        bytes extraData;
     }
 
     struct Relay {
         bytes32 slug;
-        address fill;
+        bytes32 extraData; // its keccak
     }
 
     /// CCTP on this chain; zero when CCTP isn't supported here.
@@ -93,13 +103,14 @@ contract BridgeGuardian is IIntentGuardian {
     IAcrossSpokePool public immutable spokePool;
 
     mapping(uint256 chainId => Domain destination) public cctpDestinations;
-    /// Chains with an Across SpokePool. Across refunds an unfilled deposit only through the destination's
-    /// SpokePool, so a deposit to any other chain could never be refunded.
-    mapping(uint256 chainId => bool) public acrossDestinations;
+    /// Chains with an Across SpokePool, and Across's id for each. Across refunds an unfilled deposit
+    /// only through the destination's SpokePool, so a deposit to any other chain could never be
+    /// refunded. Zero: no Across destination.
+    mapping(uint256 chainId => uint256 id) public acrossDestinations;
     /// Relay's Depository on this chain; zero when Relay isn't supported here.
     IRelayDepository public immutable relayDepository;
-    /// Every Relay chain this guardian knows, this one included: the keccak of its slug, and its fill
-    /// contract. A chain absent here is no Relay destination.
+    /// Every Relay chain this guardian knows, this one included: the keccak of its slug and of its
+    /// orders' extraData. A chain absent here (a zero slug) is no Relay destination.
     mapping(uint256 chainId => Relay chain) public relayChains;
     uint256 private s_accepted;
 
@@ -110,7 +121,8 @@ contract BridgeGuardian is IIntentGuardian {
     error UnsupportedMethod(bytes32 method);
     error MethodMismatch(bytes32 committed, bytes32 chosen);
     error UnsupportedDestination(uint256 chainId);
-    error WrongDeliveredToken(address expected, address committed);
+    error WrongDeliveredToken(bytes32 expected, bytes committed);
+    error UnsupportedEncoding(); // a recipient or token a 32-byte bridge word can't hold
     error BelowMinimum(uint256 delivered, uint256 minAmount);
     error DeadlineTooLate(uint32 fillDeadline, uint64 deadline);
     error DeadlineTooEarly(uint32 fillDeadline);
@@ -130,7 +142,7 @@ contract BridgeGuardian is IIntentGuardian {
         address usdc_,
         CctpDestination[] memory destinations,
         IAcrossSpokePool spokePool_,
-        uint256[] memory acrossDestinations_,
+        AcrossChain[] memory acrossDestinations_,
         IRelayDepository relayDepository_,
         RelayChain[] memory relayChains_
     ) {
@@ -140,14 +152,14 @@ contract BridgeGuardian is IIntentGuardian {
         relayDepository = relayDepository_;
         for (uint256 i; i < relayChains_.length; ++i) {
             RelayChain memory c = relayChains_[i];
-            relayChains[c.chainId] = Relay({ slug: keccak256(bytes(c.slug)), fill: c.fill });
+            relayChains[c.chainId] = Relay({ slug: keccak256(bytes(c.slug)), extraData: keccak256(c.extraData) });
         }
         for (uint256 i; i < destinations.length; ++i) {
             CctpDestination memory d = destinations[i];
             cctpDestinations[d.chainId] = Domain({ domain: d.domain, usdc: d.usdc });
         }
         for (uint256 i; i < acrossDestinations_.length; ++i) {
-            acrossDestinations[acrossDestinations_[i]] = true;
+            acrossDestinations[acrossDestinations_[i].chainId] = acrossDestinations_[i].id;
         }
     }
 
@@ -243,13 +255,14 @@ contract BridgeGuardian is IIntentGuardian {
             revert UnsupportedToken();
         }
         Domain memory destination = cctpDestinations[obligation.chainId];
-        if (destination.usdc == address(0)) {
+        if (destination.usdc == bytes32(0)) {
             revert UnsupportedDestination(obligation.chainId);
         }
         // CCTP only ever mints native USDC: the committed asset must be exactly that.
-        if (obligation.token != destination.usdc) {
+        if (_word(obligation.token) != destination.usdc) {
             revert WrongDeliveredToken(destination.usdc, obligation.token);
         }
+        bytes32 recipient = _word(obligation.recipient);
         uint256 maxFee;
         uint32 minFinalityThreshold;
         (maxFee, minFinalityThreshold, subsidy) = abi.decode(params, (uint256, uint32, Subsidy));
@@ -264,7 +277,7 @@ contract BridgeGuardian is IIntentGuardian {
                     BURN_TYPEHASH,
                     msg.sender,
                     intentHash,
-                    obligation.recipient,
+                    recipient,
                     obligation.chainId,
                     subsidy.minAmount,
                     maxFee,
@@ -276,13 +289,7 @@ contract BridgeGuardian is IIntentGuardian {
         IERC20(input).forceApprove(address(tokenMessenger), burned);
         // Anyone may submit the attestation on the destination (destinationCaller = 0).
         tokenMessenger.depositForBurn(
-            burned,
-            destination.domain,
-            bytes32(uint256(uint160(obligation.recipient))),
-            input,
-            bytes32(0),
-            maxFee,
-            minFinalityThreshold
+            burned, destination.domain, recipient, input, bytes32(0), maxFee, minFinalityThreshold
         );
     }
 
@@ -311,9 +318,12 @@ contract BridgeGuardian is IIntentGuardian {
         if (address(spokePool) == address(0)) {
             revert UnsupportedMethod(ACROSS);
         }
-        if (!acrossDestinations[obligation.chainId]) {
+        uint256 destination = acrossDestinations[obligation.chainId];
+        if (destination == 0) {
             revert UnsupportedDestination(obligation.chainId);
         }
+        bytes32 recipient = _word(obligation.recipient);
+        bytes32 output = _word(obligation.token);
         // The depositor receives Across's own refunds, and can sign a speed-up that lowers the output
         // and changes the recipient, so only the owner may be the depositor.
         _refundToOwner(owner, obligation);
@@ -331,9 +341,9 @@ contract BridgeGuardian is IIntentGuardian {
                     msg.sender,
                     intentHash,
                     obligation.refund,
-                    obligation.recipient,
+                    recipient,
                     obligation.chainId,
-                    obligation.token,
+                    output,
                     subsidy.minAmount,
                     outputAmount,
                     fillDeadline
@@ -345,12 +355,12 @@ contract BridgeGuardian is IIntentGuardian {
         IERC20(input).forceApprove(address(spokePool), deposited);
         spokePool.deposit(
             _word(obligation.refund),
-            _word(obligation.recipient),
+            recipient,
             _word(input),
-            _word(obligation.token),
+            output,
             deposited,
             outputAmount,
-            obligation.chainId,
+            destination,
             bytes32(0),
             // forge-lint: disable-next-line(unsafe-typecast)
             uint32(block.timestamp),
@@ -369,10 +379,10 @@ contract BridgeGuardian is IIntentGuardian {
     ///   - version: "v1", the format this guardian hashes;
     ///   - inputs: exactly one, paying `amount` of the handed token on this chain;
     ///   - refunds: at least one, each either on this chain in the handed token to the owner, or on
-    ///     the destination in the delivered token to the recipient, through that chain's fill
-    ///     contract. A refund to the intent address would arrive as a fresh deposit;
+    ///     the destination in the delivered token to the recipient, with that chain's extraData. A
+    ///     refund to the intent address would arrive as a fresh deposit;
     ///   - output: exactly one payment on the destination, of the delivered token to the recipient,
-    ///     with a minimum at least the obligation's, no calls, through the destination's fill contract;
+    ///     with a minimum at least the obligation's, no calls, with the destination's extraData;
     ///   - output deadline: within the obligation's, and far enough out to be filled;
     ///   - fees: none.
     /// The input must equal the handed amount: a deposit landing before the keeper's transaction
@@ -389,11 +399,11 @@ contract BridgeGuardian is IIntentGuardian {
         private
     {
         Relay memory local = relayChains[block.chainid];
-        if (address(relayDepository) == address(0) || local.fill == address(0)) {
+        if (address(relayDepository) == address(0) || local.slug == bytes32(0)) {
             revert UnsupportedMethod(RELAY);
         }
         Relay memory destination = relayChains[obligation.chainId];
-        if (destination.fill == address(0) || obligation.chainId == block.chainid) {
+        if (destination.slug == bytes32(0) || obligation.chainId == block.chainid) {
             revert UnsupportedDestination(obligation.chainId);
         }
         // The Depository credits the depositor: the owner, as Across's.
@@ -416,9 +426,11 @@ contract BridgeGuardian is IIntentGuardian {
             RelayOrders.InputRefund memory r = paid.refunds[i];
             bytes32 slug = keccak256(bytes(r.chainId));
             bool valid = slug == local.slug
-                ? _is(r.recipient, obligation.refund) && _is(r.currency, input) && _through(r.extraData, local.fill)
-                : slug == destination.slug && _is(r.recipient, obligation.recipient)
-                    && _is(r.currency, obligation.token) && _through(r.extraData, destination.fill);
+                ? _is(r.recipient, obligation.refund) && _is(r.currency, input)
+                    && keccak256(r.extraData) == local.extraData
+                : slug == destination.slug && keccak256(r.recipient) == keccak256(obligation.recipient)
+                    && keccak256(r.currency) == keccak256(obligation.token)
+                    && keccak256(r.extraData) == destination.extraData;
             if (!valid) {
                 // forge-lint: disable-next-line(require-revert-in-loop)
                 revert InvalidOrder();
@@ -428,12 +440,15 @@ contract BridgeGuardian is IIntentGuardian {
         RelayOrders.Output memory output = order.output;
         if (
             keccak256(bytes(output.chainId)) != destination.slug || output.payments.length != 1
-                || output.calls.length != 0 || !_through(output.extraData, destination.fill)
+                || output.calls.length != 0 || keccak256(output.extraData) != destination.extraData
         ) {
             revert InvalidOrder();
         }
         RelayOrders.OutputPayment memory payment = output.payments[0];
-        if (!_is(payment.recipient, obligation.recipient) || !_is(payment.currency, obligation.token)) {
+        if (
+            keccak256(payment.recipient) != keccak256(obligation.recipient)
+                || keccak256(payment.currency) != keccak256(obligation.token)
+        ) {
             revert InvalidOrder();
         }
         if (payment.minimumAmount < obligation.minAmount) {
@@ -474,11 +489,6 @@ contract BridgeGuardian is IIntentGuardian {
         return keccak256(value) == keccak256(abi.encodePacked(account));
     }
 
-    /// Whether an order's extraData is exactly `abi.encode(fill)`: the fill contract it goes through.
-    function _through(bytes memory extraData, address fill) private pure returns (bool) {
-        return keccak256(extraData) == keccak256(abi.encode(fill));
-    }
-
     /// Pulls the subsidy's fee from its payer, once the handed amount is at least the signed floor.
     /// The witness binds the caller, so a copy of the signature can't be spent through another
     /// caller, and binds the bridge call, so the fee pays for that call alone. An unfilled Across
@@ -511,5 +521,18 @@ contract BridgeGuardian is IIntentGuardian {
 
     function _word(address account) private pure returns (bytes32) {
         return bytes32(uint256(uint160(account)));
+    }
+
+    /// A destination recipient or token as the 32-byte word CCTP and Across take: an EVM address's
+    /// 20 bytes left-padded, or a 32-byte key (a Solana account) as is. Anything else those bridges
+    /// can't deliver to.
+    function _word(bytes calldata value) private pure returns (bytes32) {
+        if (value.length == 20) {
+            return bytes32(uint256(uint160(bytes20(value))));
+        }
+        if (value.length != 32) {
+            revert UnsupportedEncoding();
+        }
+        return bytes32(value);
     }
 }

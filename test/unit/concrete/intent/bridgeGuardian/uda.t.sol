@@ -54,9 +54,11 @@ contract BridgeGuardian_Uda_Test is EphemeralIntentExecutor_Unit_Concrete_Test {
         s_messenger = new MockTokenMessengerV2();
         s_spokePool = new MockAcrossSpokePool();
         BridgeGuardian.CctpDestination[] memory destinations = new BridgeGuardian.CctpDestination[](1);
-        destinations[0] = BridgeGuardian.CctpDestination({ chainId: ARBITRUM, domain: 3, usdc: s_usdcArbitrum });
-        uint256[] memory acrossDestinations = new uint256[](1);
-        acrossDestinations[0] = ARBITRUM;
+        destinations[0] = BridgeGuardian.CctpDestination({
+            chainId: ARBITRUM, domain: 3, usdc: bytes32(uint256(uint160(s_usdcArbitrum)))
+        });
+        BridgeGuardian.AcrossChain[] memory acrossDestinations = new BridgeGuardian.AcrossChain[](1);
+        acrossDestinations[0] = BridgeGuardian.AcrossChain({ chainId: ARBITRUM, id: ARBITRUM });
         s_guardian = new BridgeGuardian(
             ITokenMessengerV2(address(s_messenger)),
             address(s_usdc),
@@ -102,10 +104,10 @@ contract BridgeGuardian_Uda_Test is EphemeralIntentExecutor_Unit_Concrete_Test {
             source: 0,
             chainId: ARBITRUM,
             method: keccak256("cctp"),
-            recipient: s_user,
+            recipient: abi.encodePacked(s_user),
             refund: s_user,
             input: 0,
-            asset: 2,
+            token: abi.encodePacked(s_usdcArbitrum),
             minAmount: 3,
             deadline: 9,
             mode: Codes.HANDOFF_OUTPUT
@@ -114,10 +116,10 @@ contract BridgeGuardian_Uda_Test is EphemeralIntentExecutor_Unit_Concrete_Test {
             source: 0,
             chainId: ARBITRUM,
             method: keccak256("across"),
-            recipient: s_user,
+            recipient: abi.encodePacked(s_user),
             refund: s_user,
             input: 1,
-            asset: 3,
+            token: abi.encodePacked(s_usdtArbitrum),
             minAmount: 6,
             deadline: 11,
             mode: Codes.HANDOFF_OUTPUT
@@ -217,9 +219,9 @@ contract BridgeGuardian_Uda_Test is EphemeralIntentExecutor_Unit_Concrete_Test {
             obligation: Obligation({
                 chainId: ARBITRUM,
                 method: keccak256("across"),
-                recipient: s_user,
+                recipient: abi.encodePacked(s_user),
                 refund: s_user,
-                token: s_usdtArbitrum,
+                token: abi.encodePacked(s_usdtArbitrum),
                 minAmount: DEPOSIT,
                 deadline: uint64(block.timestamp + 6 hours)
             }),
@@ -362,10 +364,10 @@ contract BridgeGuardian_Uda_Test is EphemeralIntentExecutor_Unit_Concrete_Test {
             source: 0,
             chainId: ARBITRUM,
             method: keccak256("across"),
-            recipient: s_user,
+            recipient: abi.encodePacked(s_user),
             refund: s_user,
             input: 1,
-            asset: 2,
+            token: abi.encodePacked(s_usdtArbitrum),
             minAmount: 1,
             deadline: 5,
             mode: Codes.HANDOFF_OUTPUT

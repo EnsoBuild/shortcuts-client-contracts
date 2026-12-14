@@ -216,10 +216,10 @@ abstract contract IntentFixtures is Test {
             source: 0,
             chainId: chainId,
             method: keccak256("cctp"),
-            recipient: recipient,
+            recipient: abi.encodePacked(recipient),
             refund: refund,
             input: 0,
-            asset: 1,
+            token: abi.encodePacked(token),
             minAmount: 2,
             deadline: 5,
             mode: Codes.HANDOFF_OUTPUT

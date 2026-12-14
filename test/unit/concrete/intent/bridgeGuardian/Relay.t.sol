@@ -29,6 +29,19 @@ contract BridgeGuardian_Relay_Unit_Concrete_Test is Test {
     /// The quote's orderId.
     bytes32 internal constant ORDER_ID = 0x21db55588e4f4f1204e04affe9de5cf841e602414093edab0e8dab47c9b06680;
 
+    /// Non-EVM destinations, by Enso's hashed-name ids. Their orders carry empty extraData there.
+    uint256 internal constant SOLANA = 1_861_167_595;
+    uint256 internal constant BITCOIN = 2_112_777_754;
+    /// Live quote: 100 Base USDC to Solana USDC. Keys are their base58 strings decoded.
+    bytes32 internal constant SOLANA_RECIPIENT = 0x7e8c088760bfde1dddcf32c17f209b8242ee52aaf131facd88d0ea2c6d0b06f2;
+    bytes32 internal constant SOLANA_USDC = 0xc6fa7af3bedbad3a3d65f36aabc97431b1bbe4c2d2f6e0e47ca60203452f5d61;
+    bytes32 internal constant SOLANA_ORDER_ID = 0xc1d142cabba250656f62ea868c1c0ccc27f1ef5ed82f0e929c903b543408e06e;
+    /// Live quote: 100 Base USDC to BTC. A SegWit address is its witness version byte and program.
+    bytes internal constant BITCOIN_RECIPIENT = hex"00ab0d3ac7f5ade2f9dbfc024cd2e7164d68c1abae";
+    /// Relay's BTC currency, bc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqmql8k8, decoded the same way: 20 zero bytes.
+    bytes internal constant BTC = hex"0000000000000000000000000000000000000000";
+    bytes32 internal constant BITCOIN_ORDER_ID = 0x4934180612ee779a6c5bd25dbfdc4f4ccfbbc8d3b9efe9bac884c71fd4e912a6;
+
     address internal s_intent = makeAddr("Intent");
     address internal s_keeper = makeAddr("Keeper");
     MockERC20 internal s_usdc;
@@ -49,15 +62,17 @@ contract BridgeGuardian_Relay_Unit_Concrete_Test is Test {
     }
 
     function _guardian(IRelayDepository depository) internal returns (BridgeGuardian) {
-        BridgeGuardian.RelayChain[] memory chains = new BridgeGuardian.RelayChain[](2);
-        chains[0] = BridgeGuardian.RelayChain({ chainId: BASE, slug: "base", fill: FILL });
-        chains[1] = BridgeGuardian.RelayChain({ chainId: ARBITRUM, slug: "arbitrum", fill: FILL });
+        BridgeGuardian.RelayChain[] memory chains = new BridgeGuardian.RelayChain[](4);
+        chains[0] = BridgeGuardian.RelayChain({ chainId: BASE, slug: "base", extraData: abi.encode(FILL) });
+        chains[1] = BridgeGuardian.RelayChain({ chainId: ARBITRUM, slug: "arbitrum", extraData: abi.encode(FILL) });
+        chains[2] = BridgeGuardian.RelayChain({ chainId: SOLANA, slug: "solana", extraData: "" });
+        chains[3] = BridgeGuardian.RelayChain({ chainId: BITCOIN, slug: "bitcoin", extraData: "" });
         return new BridgeGuardian(
             ITokenMessengerV2(address(0)),
             address(0),
             new BridgeGuardian.CctpDestination[](0),
             IAcrossSpokePool(address(0)),
-            new uint256[](0),
+            new BridgeGuardian.AcrossChain[](0),
             depository,
             chains
         );
@@ -113,12 +128,72 @@ contract BridgeGuardian_Relay_Unit_Concrete_Test is Test {
         return Obligation({
             chainId: ARBITRUM,
             method: s_guardian.RELAY(),
-            recipient: RECIPIENT,
+            recipient: abi.encodePacked(RECIPIENT),
             refund: OWNER,
-            token: USDC_ARBITRUM,
+            token: abi.encodePacked(USDC_ARBITRUM),
             minAmount: MINIMUM,
             deadline: DEADLINE
         });
+    }
+
+    /// A live non-EVM quote's orderData: Base USDC in, refunds on Base and on the destination, one
+    /// payment out, all with the destination's empty extraData there.
+    function _nonEvm(
+        string memory slug,
+        uint256 salt,
+        bytes memory recipient,
+        bytes memory currency,
+        uint256 minimum,
+        uint256 expected,
+        uint32 deadline
+    )
+        internal
+        pure
+        returns (RelayOrders.Order memory order)
+    {
+        order.version = "v1";
+        order.solverChainId = "base";
+        order.solver = 0xf70da97812CB96acDF810712Aa562db8dfA3dbEF;
+        order.salt = salt;
+        order.inputs = new RelayOrders.Input[](1);
+        order.inputs[0].payment = RelayOrders.InputPayment({
+            chainId: "base", currency: abi.encodePacked(USDC_BASE), amount: AMOUNT, weight: 1
+        });
+        order.inputs[0].refunds = new RelayOrders.InputRefund[](2);
+        order.inputs[0].refunds[0] = _refund("base", OWNER, USDC_BASE);
+        order.inputs[0].refunds[0].deadline = deadline;
+        order.inputs[0].refunds[1] = RelayOrders.InputRefund({
+            chainId: slug, recipient: recipient, currency: currency, minimumAmount: 0, deadline: deadline, extraData: ""
+        });
+        order.output.chainId = slug;
+        order.output.payments = new RelayOrders.OutputPayment[](1);
+        order.output.payments[0] = RelayOrders.OutputPayment({
+            recipient: recipient, currency: currency, minimumAmount: minimum, expectedAmount: expected
+        });
+        order.output.calls = new bytes[](0);
+        order.output.deadline = deadline;
+        order.output.extraData = "";
+        order.fees = new RelayOrders.Fee[](0);
+    }
+
+    function _nonEvmObligation(uint256 chainId, RelayOrders.Order memory order) internal returns (Obligation memory) {
+        vm.warp(order.output.deadline - 1 days);
+        RelayOrders.OutputPayment memory payment = order.output.payments[0];
+        return Obligation({
+            chainId: chainId,
+            method: s_guardian.RELAY(),
+            recipient: payment.recipient,
+            refund: OWNER,
+            token: payment.currency,
+            minAmount: payment.minimumAmount,
+            deadline: order.output.deadline
+        });
+    }
+
+    function _acceptNonEvm(uint256 chainId, RelayOrders.Order memory order, bytes32 orderId) internal {
+        assertEq(RelayOrders.id(order), orderId, "the quote's orderId");
+        _accept(_nonEvmObligation(chainId, order), order, AMOUNT);
+        assertEq(s_depository.last().id, orderId, "deposited against it");
     }
 
     function _context(RelayOrders.Order memory order) internal view returns (bytes memory) {
@@ -159,6 +234,65 @@ contract BridgeGuardian_Relay_Unit_Concrete_Test is Test {
         assertEq(d.amount, AMOUNT, "amount");
         assertEq(s_usdc.balanceOf(address(s_guardian)), 0, "nothing rests");
         assertEq(s_usdc.allowance(address(s_guardian), address(s_depository)), 0, "approval consumed");
+    }
+
+    /// A live Solana quote: the recipient and USDC are 32-byte keys, compared as committed.
+    function test_Relay_Solana_LiveQuote() external {
+        RelayOrders.Order memory order = _nonEvm(
+            "solana",
+            0x2bc38267fb83f7c550e2bbb722d169825227f12ad24b62f2dd99df261c8ef0a7,
+            abi.encodePacked(SOLANA_RECIPIENT),
+            abi.encodePacked(SOLANA_USDC),
+            97_950_791,
+            99_949_786,
+            1_797_886_122
+        );
+        _acceptNonEvm(SOLANA, order, SOLANA_ORDER_ID);
+    }
+
+    /// A live Bitcoin quote: a P2WPKH recipient, and BTC named as Relay names it.
+    function test_Relay_Bitcoin_LiveQuote() external {
+        RelayOrders.Order memory order = _nonEvm(
+            "bitcoin",
+            0xd0fb2c731809112147fb38e641781600527574f75ce2226363c5807197788d54,
+            BITCOIN_RECIPIENT,
+            BTC,
+            210_454,
+            214_749,
+            1_797_888_194
+        );
+        _acceptNonEvm(BITCOIN, order, BITCOIN_ORDER_ID);
+    }
+
+    /// A non-EVM destination's extraData is its own: an EVM fill contract there is refused.
+    function test_Relay_Solana_FillExtraData_Reverts() external {
+        RelayOrders.Order memory order = _nonEvm(
+            "solana",
+            0x2bc38267fb83f7c550e2bbb722d169825227f12ad24b62f2dd99df261c8ef0a7,
+            abi.encodePacked(SOLANA_RECIPIENT),
+            abi.encodePacked(SOLANA_USDC),
+            97_950_791,
+            99_949_786,
+            1_797_886_122
+        );
+        order.output.extraData = abi.encode(FILL);
+        Obligation memory o = _nonEvmObligation(SOLANA, order);
+        Token memory token = Token({ tokenType: TokenType.ERC20, data: abi.encode(USDC_BASE, AMOUNT) });
+        bytes memory context = _context(order);
+        vm.expectRevert(BridgeGuardian.InvalidOrder.selector);
+        vm.prank(s_intent);
+        s_guardian.accept(keccak256("intent"), OWNER, s_keeper, token, AMOUNT, o, context);
+    }
+
+    /// Bytes compare exactly: a committed recipient padded to 32 bytes is another recipient.
+    function test_Relay_PaddedCommittedRecipient_Reverts() external {
+        Obligation memory o = _obligation();
+        o.recipient = abi.encode(RECIPIENT);
+        Token memory token = Token({ tokenType: TokenType.ERC20, data: abi.encode(USDC_BASE, AMOUNT) });
+        bytes memory context = _context(_order());
+        vm.expectRevert(BridgeGuardian.InvalidOrder.selector);
+        vm.prank(s_intent);
+        s_guardian.accept(keccak256("intent"), OWNER, s_keeper, token, AMOUNT, o, context);
     }
 
     /// The solver, salt, expected amount and refund minimums and deadlines reach no one's funds: the

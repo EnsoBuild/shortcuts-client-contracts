@@ -45,12 +45,13 @@ abstract contract BridgeConfig is IntentDeployment {
         address usdc;
         BridgeGuardian.CctpDestination[] destinations;
         address spokePool;
-        uint256[] acrossDestinations;
+        BridgeGuardian.AcrossChain[] acrossDestinations;
         address relayDepository;
         BridgeGuardian.RelayChain[] relayChains;
     }
 
-    /// Relay's Depository and fill contract (erc20Router) at their usual address; Linea has its own.
+    /// Relay's Depository and EVM fill contract (erc20Router) at their usual address; Linea has its
+    /// own. An EVM order's extraData is `abi.encode(fill)`; Solana's and Bitcoin's is empty.
     address internal constant RELAY_DEPOSITORY = 0x4cD00E387622C35bDDB9b4c962C136462338BC31;
     address internal constant RELAY_FILL = 0x0729E2a4716d9f7dD17858d5d504426D228697f7;
     address internal constant RELAY_DEPOSITORY_LINEA = 0x59916DA825D2D2eC1BF878D71c88826F6633ecca;
@@ -96,11 +97,11 @@ abstract contract BridgeConfig is IntentDeployment {
         return (address(0), new BridgeGuardian.RelayChain[](0));
     }
 
-    /// Relay chains among Enso's chains: chain id, Relay's chain slug, and the fill contract an
-    /// order's extraData names there. From Relay's chains API (`protocol.v2.chainId`, the
-    /// `erc20Router`), and the orders of live quotes.
+    /// Relay chains among Enso's chains, plus Solana and Bitcoin as destinations: Enso chain id,
+    /// Relay's chain slug, and the extraData an order carries there. From Relay's chains API
+    /// (`protocol.v2.chainId`, the `erc20Router`), and the orders of live quotes.
     function _relayChains() internal pure returns (BridgeGuardian.RelayChain[] memory c) {
-        c = new BridgeGuardian.RelayChain[](25);
+        c = new BridgeGuardian.RelayChain[](27);
         c[0] = _r(ChainId.ETHEREUM, "ethereum");
         c[1] = _r(ChainId.OPTIMISM, "optimism");
         c[2] = _r(ChainId.BINANCE, "bnb");
@@ -122,10 +123,14 @@ abstract contract BridgeConfig is IntentDeployment {
         c[18] = _r(ChainId.ARBITRUM, "arbitrum");
         c[19] = _r(ChainId.AVALANCHE, "avalanche");
         c[20] = _r(ChainId.INK, "ink");
-        c[21] = BridgeGuardian.RelayChain({ chainId: ChainId.LINEA, slug: "linea", fill: RELAY_FILL_LINEA });
+        c[21] = BridgeGuardian.RelayChain({
+            chainId: ChainId.LINEA, slug: "linea", extraData: abi.encode(RELAY_FILL_LINEA)
+        });
         c[22] = _r(ChainId.BERACHAIN, "berachain");
         c[23] = _r(ChainId.PLUME, "plume");
         c[24] = _r(ChainId.KATANA, "katana");
+        c[25] = BridgeGuardian.RelayChain({ chainId: ChainId.SOLANA, slug: "solana", extraData: "" });
+        c[26] = BridgeGuardian.RelayChain({ chainId: ChainId.BITCOIN, slug: "bitcoin", extraData: "" });
     }
 
     /// This chain's CCTP messenger and USDC (zero when CCTP isn't here), and every other CCTP chain
@@ -147,7 +152,7 @@ abstract contract BridgeConfig is IntentDeployment {
             return (address(0), address(0), new BridgeGuardian.CctpDestination[](0));
         }
         tokenMessenger = TOKEN_MESSENGER;
-        usdc = all[local].usdc;
+        usdc = address(uint160(uint256(all[local].usdc)));
         destinations = new BridgeGuardian.CctpDestination[](all.length - 1);
         uint256 n;
         for (uint256 i; i < all.length; ++i) {
@@ -180,8 +185,8 @@ abstract contract BridgeConfig is IntentDeployment {
     }
 
     /// This chain's Across SpokePool (zero when Across isn't here), and every other Across chain as a
-    /// destination.
-    function _across() internal view returns (address spokePool, uint256[] memory destinations) {
+    /// destination. Across's id for each is its EVM chain id.
+    function _across() internal view returns (address spokePool, BridgeGuardian.AcrossChain[] memory destinations) {
         AcrossChain[] memory all = _acrossChains();
         uint256 chainId = _chainId();
         uint256 local = type(uint256).max;
@@ -191,14 +196,14 @@ abstract contract BridgeConfig is IntentDeployment {
             }
         }
         if (local == type(uint256).max) {
-            return (address(0), new uint256[](0));
+            return (address(0), new BridgeGuardian.AcrossChain[](0));
         }
         spokePool = all[local].spokePool;
-        destinations = new uint256[](all.length - 1);
+        destinations = new BridgeGuardian.AcrossChain[](all.length - 1);
         uint256 n;
         for (uint256 i; i < all.length; ++i) {
             if (i != local) {
-                destinations[n++] = all[i].chainId;
+                destinations[n++] = BridgeGuardian.AcrossChain({ chainId: all[i].chainId, id: all[i].chainId });
             }
         }
     }
@@ -249,14 +254,19 @@ abstract contract BridgeConfig is IntentDeployment {
             require(config.relayDepository.code.length != 0, "Relay depository not deployed");
             for (uint256 i; i < config.relayChains.length; ++i) {
                 if (config.relayChains[i].chainId == chainId) {
-                    require(config.relayChains[i].fill.code.length != 0, "Relay fill contract not deployed");
+                    address fill = abi.decode(config.relayChains[i].extraData, (address));
+                    require(fill.code.length != 0, "Relay fill contract not deployed");
                 }
             }
         }
     }
 
     function _r(uint256 chainId, string memory slug) private pure returns (BridgeGuardian.RelayChain memory) {
-        return BridgeGuardian.RelayChain({ chainId: chainId, slug: slug, fill: RELAY_FILL });
+        return BridgeGuardian.RelayChain({ chainId: chainId, slug: slug, extraData: abi.encode(RELAY_FILL) });
+    }
+
+    function _word(address account) internal pure returns (bytes32) {
+        return bytes32(uint256(uint160(account)));
     }
 
     function _d(
@@ -268,6 +278,6 @@ abstract contract BridgeConfig is IntentDeployment {
         pure
         returns (BridgeGuardian.CctpDestination memory)
     {
-        return BridgeGuardian.CctpDestination({ chainId: chainId, domain: domain, usdc: usdc });
+        return BridgeGuardian.CctpDestination({ chainId: chainId, domain: domain, usdc: _word(usdc) });
     }
 }

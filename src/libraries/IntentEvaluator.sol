@@ -326,7 +326,7 @@ library IntentEvaluator {
             if (h.source >= c.sources.length || c.sources[h.source].kind != Codes.GUARDIAN) {
                 return MALFORMED;
             }
-            if (h.input >= c.assets.length || h.asset >= c.assets.length) {
+            if (h.input >= c.assets.length) {
                 return MALFORMED;
             }
             if (h.minAmount >= c.terms.length || h.deadline >= c.terms.length || h.mode > Codes.HANDOFF_BALANCE) {
@@ -972,7 +972,7 @@ library IntentEvaluator {
             method: h.method,
             recipient: h.recipient,
             refund: h.refund,
-            token: c.assets[h.asset].token,
+            token: h.token,
             minAmount: _nonNegative(_eval(c, run, s, h.minAmount, r)),
             deadline: _deadline(_nonNegative(_eval(c, run, s, h.deadline, r)))
         });

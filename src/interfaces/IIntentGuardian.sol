@@ -5,11 +5,11 @@ import { Token } from "./IEnsoRouter.sol";
 
 /// A delivery obligation, built from a Handoff at execution.
 struct Obligation {
-    uint256 chainId;
+    uint256 chainId; // Enso's chain id (see Handoff.chainId)
     bytes32 method; // 0 = any method the guardian supports
-    address recipient;
-    address refund; // refunds the method itself makes
-    address token;
+    bytes recipient; // in the destination chain's raw encoding
+    address refund; // refunds the method itself makes, on the source chain
+    bytes token; // the delivered token, in the destination chain's raw encoding
     uint256 minAmount;
     uint64 deadline;
 }

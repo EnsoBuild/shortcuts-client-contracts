@@ -262,9 +262,9 @@ contract BridgeGuardian_Fork_Test is Test {
         return Obligation({
             chainId: chainId,
             method: method,
-            recipient: s_user,
+            recipient: abi.encodePacked(s_user),
             refund: s_user,
-            token: delivered,
+            token: abi.encodePacked(delivered),
             minAmount: minAmount,
             deadline: uint64(block.timestamp + 6 hours)
         });

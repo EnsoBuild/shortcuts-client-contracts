@@ -20,6 +20,12 @@ contract BridgeGuardian_Unit_Concrete_Test is Test {
     uint32 internal constant ARBITRUM_DOMAIN = 3;
     uint256 internal constant BNB = 56;
     uint256 internal constant SONIC = 146;
+    /// Solana: Enso's id (a hashed name), Circle's domain, Across's id, and 32-byte keys.
+    uint256 internal constant SOLANA = 1_861_167_595;
+    uint32 internal constant SOLANA_DOMAIN = 5;
+    uint256 internal constant ACROSS_SOLANA = 34_268_394_551_451;
+    bytes32 internal constant SOLANA_USDC = keccak256("USDC mint");
+    bytes32 internal constant SOLANA_USER = keccak256("User's token account");
 
     address internal s_intent = makeAddr("Intent"); // the caller: an intent address or a router
     address internal s_user = makeAddr("User");
@@ -46,12 +52,15 @@ contract BridgeGuardian_Unit_Concrete_Test is Test {
         s_usdt = new MockERC20("Tether", "USDT");
         s_messenger = new MockTokenMessengerV2();
         s_spokePool = new MockAcrossSpokePool();
-        BridgeGuardian.CctpDestination[] memory destinations = new BridgeGuardian.CctpDestination[](1);
-        destinations[0] =
-            BridgeGuardian.CctpDestination({ chainId: ARBITRUM, domain: ARBITRUM_DOMAIN, usdc: s_usdcArbitrum });
-        uint256[] memory acrossDestinations = new uint256[](2);
-        acrossDestinations[0] = ARBITRUM;
-        acrossDestinations[1] = BNB;
+        BridgeGuardian.CctpDestination[] memory destinations = new BridgeGuardian.CctpDestination[](2);
+        destinations[0] = BridgeGuardian.CctpDestination({
+            chainId: ARBITRUM, domain: ARBITRUM_DOMAIN, usdc: bytes32(uint256(uint160(s_usdcArbitrum)))
+        });
+        destinations[1] = BridgeGuardian.CctpDestination({ chainId: SOLANA, domain: SOLANA_DOMAIN, usdc: SOLANA_USDC });
+        BridgeGuardian.AcrossChain[] memory acrossDestinations = new BridgeGuardian.AcrossChain[](3);
+        acrossDestinations[0] = BridgeGuardian.AcrossChain({ chainId: ARBITRUM, id: ARBITRUM });
+        acrossDestinations[1] = BridgeGuardian.AcrossChain({ chainId: BNB, id: BNB });
+        acrossDestinations[2] = BridgeGuardian.AcrossChain({ chainId: SOLANA, id: ACROSS_SOLANA });
         s_guardian = new BridgeGuardian(
             ITokenMessengerV2(address(s_messenger)),
             address(s_usdc),
@@ -96,9 +105,9 @@ contract BridgeGuardian_Unit_Concrete_Test is Test {
         return Obligation({
             chainId: ARBITRUM,
             method: method,
-            recipient: s_user,
+            recipient: abi.encodePacked(s_user),
             refund: s_user,
-            token: delivered,
+            token: abi.encodePacked(delivered),
             minAmount: minAmount,
             deadline: uint64(block.timestamp + 6 hours)
         });
@@ -234,9 +243,48 @@ contract BridgeGuardian_Unit_Concrete_Test is Test {
         Token memory usdc = _token(address(s_usdc));
         bytes memory context = _cctpContext(0);
         vm.expectRevert(
-            abi.encodeWithSelector(BridgeGuardian.WrongDeliveredToken.selector, s_usdcArbitrum, s_usdtArbitrum)
+            abi.encodeWithSelector(
+                BridgeGuardian.WrongDeliveredToken.selector,
+                bytes32(uint256(uint160(s_usdcArbitrum))),
+                abi.encodePacked(s_usdtArbitrum)
+            )
         );
         _accept(usdc, o, context);
+    }
+
+    /// A non-EVM destination: the mint recipient and the delivered USDC are 32-byte keys, as is.
+    function test_Cctp_Solana_BurnsToTheKey() external {
+        Obligation memory o = _obligation(s_guardian.CCTP(), s_usdcArbitrum, AMOUNT - 1e6);
+        o.chainId = SOLANA;
+        o.recipient = abi.encodePacked(SOLANA_USER);
+        o.token = abi.encodePacked(SOLANA_USDC);
+        _accept(_token(address(s_usdc)), o, _cctpContext(1e6));
+        (, uint32 domain, bytes32 mintRecipient,,,,) = s_messenger.last();
+        assertEq(domain, SOLANA_DOMAIN, "domain");
+        assertEq(mintRecipient, SOLANA_USER, "the key as is");
+    }
+
+    /// CCTP and Across take a 32-byte word: a recipient that is neither 20 nor 32 bytes is refused.
+    function test_Cctp_LongRecipient_Reverts() external {
+        Obligation memory o = _obligation(s_guardian.CCTP(), s_usdcArbitrum, 0);
+        o.recipient = abi.encodePacked(SOLANA_USER, uint8(1));
+        Token memory usdc = _token(address(s_usdc));
+        bytes memory context = _cctpContext(0);
+        vm.expectRevert(BridgeGuardian.UnsupportedEncoding.selector);
+        _accept(usdc, o, context);
+    }
+
+    /// Across names Solana by its own id, not Enso's.
+    function test_Across_Solana_DepositsToAcrossId() external {
+        Obligation memory o = _obligation(s_guardian.ACROSS(), s_usdtArbitrum, 99e6);
+        o.chainId = SOLANA;
+        o.recipient = abi.encodePacked(SOLANA_USER);
+        o.token = abi.encodePacked(SOLANA_USDC);
+        _accept(_token(address(s_usdt)), o, _acrossContext(99e6, uint32(block.timestamp + 2 hours)));
+        MockAcrossSpokePool.Deposit memory d = s_spokePool.last();
+        assertEq(d.destinationChainId, ACROSS_SOLANA, "Across's id");
+        assertEq(d.recipient, SOLANA_USER, "recipient");
+        assertEq(d.outputToken, SOLANA_USDC, "output");
     }
 
     function test_Cctp_UnknownDestination_Reverts() external {
@@ -342,7 +390,7 @@ contract BridgeGuardian_Unit_Concrete_Test is Test {
     function test_Across_AnyToken() external {
         Obligation memory delivered = _obligation(s_guardian.ACROSS(), makeAddr("another token"), 99e6);
         _accept(_token(address(s_usdt)), delivered, _acrossContext(99e6, uint32(block.timestamp + 2 hours)));
-        assertEq(s_spokePool.last().outputToken, bytes32(uint256(uint160(delivered.token))), "another token");
+        assertEq(s_spokePool.last().outputToken, Subsidies.word(delivered.token), "another token");
     }
 
     /// A chain without an Across SpokePool can't refund an unfilled deposit, so it is refused.
@@ -440,7 +488,7 @@ contract BridgeGuardian_Unit_Concrete_Test is Test {
         vm.expectRevert(SignatureVerification.InvalidSigner.selector);
         _accept(usdt, o, lower);
 
-        o.recipient = makeAddr("Elsewhere");
+        o.recipient = abi.encodePacked(makeAddr("Elsewhere"));
         bytes memory signed = _acrossContext(AMOUNT, fillDeadline, subsidy);
         vm.expectRevert(SignatureVerification.InvalidSigner.selector);
         _accept(usdt, o, signed);
@@ -550,7 +598,7 @@ contract BridgeGuardian_Unit_Concrete_Test is Test {
         vm.expectRevert(SignatureVerification.InvalidSigner.selector);
         _accept(usdc, o, higher);
 
-        o.recipient = makeAddr("Elsewhere");
+        o.recipient = abi.encodePacked(makeAddr("Elsewhere"));
         bytes memory signed = _cctpContext(FEE, subsidy);
         vm.expectRevert(SignatureVerification.InvalidSigner.selector);
         _accept(usdc, o, signed);

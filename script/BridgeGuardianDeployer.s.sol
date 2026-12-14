@@ -27,17 +27,18 @@ contract BridgeGuardianDeployer is BridgeConfig {
         require(address(guardian.spokePool()) == config.spokePool, "spokePool mismatch");
         for (uint256 i; i < config.destinations.length; ++i) {
             BridgeGuardian.CctpDestination memory d = config.destinations[i];
-            (uint32 domain, address usdc) = guardian.cctpDestinations(d.chainId);
+            (uint32 domain, bytes32 usdc) = guardian.cctpDestinations(d.chainId);
             require(domain == d.domain && usdc == d.usdc, "destination mismatch");
         }
         for (uint256 i; i < config.acrossDestinations.length; ++i) {
-            require(guardian.acrossDestinations(config.acrossDestinations[i]), "across destination mismatch");
+            BridgeGuardian.AcrossChain memory a = config.acrossDestinations[i];
+            require(guardian.acrossDestinations(a.chainId) == a.id, "across destination mismatch");
         }
         require(address(guardian.relayDepository()) == config.relayDepository, "relayDepository mismatch");
         for (uint256 i; i < config.relayChains.length; ++i) {
             BridgeGuardian.RelayChain memory c = config.relayChains[i];
-            (bytes32 slug, address fill) = guardian.relayChains(c.chainId);
-            require(slug == keccak256(bytes(c.slug)) && fill == c.fill, "relay chain mismatch");
+            (bytes32 slug, bytes32 extraData) = guardian.relayChains(c.chainId);
+            require(slug == keccak256(bytes(c.slug)) && extraData == keccak256(c.extraData), "relay chain mismatch");
         }
     }
 }

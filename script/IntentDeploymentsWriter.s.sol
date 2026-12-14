@@ -119,7 +119,7 @@ contract IntentDeploymentsWriter is BridgeConfig {
             methods[n++] = "across";
             string[] memory destinations = new string[](config.acrossDestinations.length);
             for (uint256 i; i < destinations.length; ++i) {
-                destinations[i] = vm.toString(config.acrossDestinations[i]);
+                destinations[i] = vm.toString(config.acrossDestinations[i].chainId);
             }
             vm.serializeString(key, "acrossDestinations", destinations);
         }

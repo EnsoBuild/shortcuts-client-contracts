@@ -56,9 +56,9 @@ contract EphemeralIntentExecutor_Handoff_Test is EphemeralIntentExecutor_Unit_Co
         Obligation memory o = s_guardian.lastObligation();
         assertEq(o.chainId, DESTINATION, "destination");
         assertEq(o.method, keccak256("cctp"), "method");
-        assertEq(o.recipient, s_user, "recipient");
+        assertEq(o.recipient, abi.encodePacked(s_user), "recipient");
         assertEq(o.refund, s_user, "refund");
-        assertEq(o.token, address(s_tokenIn), "delivered asset");
+        assertEq(o.token, abi.encodePacked(address(s_tokenIn)), "delivered token");
         assertEq(o.minAmount, DEPOSIT - FEE, "minimum = consumed - fee");
         assertEq(o.deadline, block.timestamp + 6 hours, "deadline = now + window");
         assertTrue(s_guardian.lastIntentHash() != bytes32(0), "intent hash passed");
@@ -189,10 +189,10 @@ contract EphemeralIntentExecutor_Handoff_Test is EphemeralIntentExecutor_Unit_Co
             source: 0,
             chainId: DESTINATION,
             method: keccak256("cctp"),
-            recipient: s_user,
+            recipient: abi.encodePacked(s_user),
             refund: s_user,
             input: 1,
-            asset: 2,
+            token: abi.encodePacked(address(s_tokenOut)),
             minAmount: 2,
             deadline: 5,
             mode: Codes.HANDOFF_OUTPUT
@@ -257,7 +257,7 @@ contract EphemeralIntentExecutor_Handoff_Test is EphemeralIntentExecutor_Unit_Co
         Handoff[] memory handoffs = new Handoff[](2);
         handoffs[0] = c.handoffs[0];
         handoffs[1] = c.handoffs[0];
-        handoffs[1].recipient = s_stranger;
+        handoffs[1].recipient = abi.encodePacked(s_stranger);
         handoffs[1].minAmount = 6;
         c.handoffs = handoffs;
         Predicate[] memory predicates = new Predicate[](3);
@@ -280,7 +280,7 @@ contract EphemeralIntentExecutor_Handoff_Test is EphemeralIntentExecutor_Unit_Co
         _run(s_keeper, root, _withRoute(_execution(intent), hex"c0ffee"));
         assertEq(s_tokenOut.balanceOf(address(s_guardian)), 230 ether, "both handed");
         assertEq(s_guardian.lastAmount(), 30 ether, "the second rule hands its own holding");
-        assertEq(s_guardian.lastObligation().recipient, s_stranger, "to its own recipient");
+        assertEq(s_guardian.lastObligation().recipient, abi.encodePacked(s_stranger), "to its own recipient");
     }
 
     /// Every handoff of an active rule runs, whatever its group, and takes its input whole: a rule
@@ -330,10 +330,10 @@ contract EphemeralIntentExecutor_Handoff_Test is EphemeralIntentExecutor_Unit_Co
             source: 0,
             chainId: DESTINATION,
             method: bytes32(0),
-            recipient: s_user,
+            recipient: abi.encodePacked(s_user),
             refund: s_user,
             input: 1,
-            asset: 2,
+            token: abi.encodePacked(address(s_tokenOut)),
             minAmount: 0,
             deadline: 3,
             mode: Codes.HANDOFF_OUTPUT

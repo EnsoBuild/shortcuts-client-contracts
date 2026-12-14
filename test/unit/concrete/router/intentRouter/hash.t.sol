@@ -31,10 +31,10 @@ import { Test } from "forge-std/Test.sol";
 /// an ephemeral tree commits to, for the same struct.
 contract IntentRouter_Hash_Unit_Concrete_Test is Test {
     address internal constant ROUTER = 0x7777777777777777777777777777777777777777;
-    bytes32 internal constant STRUCT_HASH = 0x3308ff02509a20b26919b869e20bb75607c2ed855ea15f655cea38696cbbee59;
-    bytes32 internal constant DIGEST = 0x72966ac270181bd876ae9155c49d9b3dafb00bba45de5c81247587d0b5c022f0;
+    bytes32 internal constant STRUCT_HASH = 0xb3511675f84627639b74f1840f6d375dd13c13f0cc5c5a6cf5ec7d2ac4fb6b46;
+    bytes32 internal constant DIGEST = 0x3bf2a20e1bfbf4021ba98e278755e33caec7e0a05b27d5a985245a5408f5846e;
     /// keccak256(keccak256(abi.encode(intent))), from viem's encodeAbiParameters.
-    bytes32 internal constant LEAF = 0x6323ffb23a6aa2a4b7a56c90078e19f86259dab930d1f7624b1af6fb30c12b86;
+    bytes32 internal constant LEAF = 0x1b9b32d132040686f48f963990c9d669d259b805a626652190484a7b325ac8c8;
 
     function test_WhenHashedAgainstTheReferenceEncoder() external {
         vm.chainId(31_337);
@@ -91,10 +91,11 @@ contract IntentRouter_Hash_Unit_Concrete_Test is Test {
             source: 0,
             chainId: 42_161,
             method: keccak256("cctp"),
-            recipient: 0x2222222222222222222222222222222222222222,
+            recipient: abi.encodePacked(0x2222222222222222222222222222222222222222),
             refund: 0x1111111111111111111111111111111111111111,
             input: 0,
-            asset: 1,
+            // A 32-byte key, as a Solana mint is.
+            token: hex"c6fa7af3bedbad3a3d65f36aabc97431b1bbe4c2d2f6e0e47ca60203452f5d61",
             minAmount: 2,
             deadline: 1,
             mode: 1

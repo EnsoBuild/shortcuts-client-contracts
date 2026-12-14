@@ -132,13 +132,15 @@ struct Consume {
 
 struct Handoff {
     uint16 source; // a GUARDIAN source
-    uint256 chainId; // where delivery happens; may be the execution chain
+    uint256 chainId; // where delivery happens; may be the execution chain. Enso's id: the chain's native
+    // numeric id, or for a chain without one, uint32(bytes4(keccak256(its lowercase name)))
     bytes32 method; // keccak256 of the delivery method's name; 0 = any
-    address recipient;
+    bytes recipient; // on `chainId`, in that chain's raw encoding (an EVM address's 20 bytes, a
+    // Solana key's 32, a Bitcoin witness version byte and program)
     address refund; // receives refunds the delivery method makes; the intent address would re-trigger
     // the rules (BridgeGuardian refuses it for Across; the SDK lints it)
     uint16 input; // source-chain asset handed to the guardian
-    uint16 asset; // delivered asset, on `chainId` (the SDK lints it; check doesn't)
+    bytes token; // delivered token on `chainId`, encoded as `recipient` is (the SDK lints it)
     uint16 minAmount; // term index
     uint16 deadline; // term index
     uint8 mode; // Codes.HANDOFF_OUTPUT | HANDOFF_BALANCE: how much of `input` is handed over

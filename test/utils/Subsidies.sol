@@ -14,10 +14,10 @@ library Subsidies {
 
     bytes32 internal constant TOKEN_PERMISSIONS_TYPEHASH = keccak256("TokenPermissions(address token,uint256 amount)");
     bytes32 internal constant PERMIT_DEPOSIT_TYPEHASH = keccak256(
-        "PermitWitnessTransferFrom(TokenPermissions permitted,address spender,uint256 nonce,uint256 deadline,Deposit witness)Deposit(address caller,bytes32 intentHash,address refund,address recipient,uint256 chainId,address output,uint256 minAmount,uint256 outputAmount,uint32 fillDeadline)TokenPermissions(address token,uint256 amount)"
+        "PermitWitnessTransferFrom(TokenPermissions permitted,address spender,uint256 nonce,uint256 deadline,Deposit witness)Deposit(address caller,bytes32 intentHash,address refund,bytes32 recipient,uint256 chainId,bytes32 output,uint256 minAmount,uint256 outputAmount,uint32 fillDeadline)TokenPermissions(address token,uint256 amount)"
     );
     bytes32 internal constant PERMIT_BURN_TYPEHASH = keccak256(
-        "PermitWitnessTransferFrom(TokenPermissions permitted,address spender,uint256 nonce,uint256 deadline,Burn witness)Burn(address caller,bytes32 intentHash,address recipient,uint256 chainId,uint256 minAmount,uint256 maxFee,uint32 minFinalityThreshold)TokenPermissions(address token,uint256 amount)"
+        "PermitWitnessTransferFrom(TokenPermissions permitted,address spender,uint256 nonce,uint256 deadline,Burn witness)Burn(address caller,bytes32 intentHash,bytes32 recipient,uint256 chainId,uint256 minAmount,uint256 maxFee,uint32 minFinalityThreshold)TokenPermissions(address token,uint256 amount)"
     );
 
     /// The CCTP burn a subsidy pays for, as the guardian hashes it.
@@ -80,9 +80,9 @@ library Subsidies {
                 d.caller,
                 d.intentHash,
                 o.refund,
-                o.recipient,
+                word(o.recipient),
                 o.chainId,
-                o.token,
+                word(o.token),
                 d.minAmount,
                 d.outputAmount,
                 d.fillDeadline
@@ -97,13 +97,18 @@ library Subsidies {
                 guardian.BURN_TYPEHASH(),
                 b.caller,
                 b.intentHash,
-                o.recipient,
+                word(o.recipient),
                 o.chainId,
                 b.minAmount,
                 b.maxFee,
                 b.minFinalityThreshold
             )
         );
+    }
+
+    /// A destination recipient or token as the 32-byte word the guardian's witnesses carry.
+    function word(bytes memory value) internal pure returns (bytes32) {
+        return value.length == 20 ? bytes32(uint256(uint160(bytes20(value)))) : bytes32(value);
     }
 
     function _sign(

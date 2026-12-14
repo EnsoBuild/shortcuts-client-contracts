@@ -359,10 +359,21 @@ level committed in the source's config, or the call reverts `WrongLevel`.
   which can include dust or other deposits of it, in the same bridge call.
 - Any other value gives `MALFORMED`.
 
+**Destinations.** A handoff names its destination by Enso's chain id: the
+chain's native numeric id, or for a chain without one,
+`uint32(bytes4(keccak256(its lowercase name)))` (Solana `1861167595`, Bitcoin
+`2112777754`). Its `recipient` and delivered `token` are `bytes`, in the
+destination chain's raw encoding: an EVM address's 20 bytes, a Solana key's 32,
+a Bitcoin SegWit or Taproot address's witness version byte and program. The
+evaluator never reads them; each guardian checks them against what its bridge
+takes. `input` is an index into `assets`, the source-chain asset handed over.
+The delivered token is not an asset: nothing on the source chain can measure a
+balance on the destination.
+
 **Obligation.** It is built entirely from committed data:
 
 - the destination chain, method (zero = any), recipient and refund address;
-- the delivered asset's token;
+- the delivered token;
 - `minAmount` and `deadline`, from the frozen terms, clamped at zero;
 - a `deadline` above `uint64` max is clamped to that maximum.
 
@@ -634,11 +645,20 @@ EnsoRouter for exactly those amounts.
   `NONE` otherwise. A receipt is unique per guardian only.
 - **Zero amounts.** `amount == 0` reverts `ZeroAmount`, after the method's own
   checks.
+- **Destination tables.** Each method's destinations are keyed by Enso chain id
+  and hold what that bridge needs to reach the chain, EVM or not. CCTP and
+  Across take a recipient and token as a 32-byte word: a 20-byte value is
+  left-padded, a 32-byte one taken as is, and any other length reverts
+  `UnsupportedEncoding`. Relay compares the committed bytes with the order's
+  exactly.
 - **CCTP.**
   - Params are `(uint256 maxFee, uint32 minFinalityThreshold, Subsidy subsidy)`.
   - The input must be the local USDC.
-  - The destination must be in the table, and the delivered token must be that
-    destination's native USDC.
+  - The destination must be in the table, which holds its Circle domain and its
+    native USDC as a 32-byte word (an EVM address padded, a Solana mint as is).
+    The delivered token's word must equal it (`WrongDeliveredToken`). The
+    recipient's word is the mint recipient; on Solana CCTP mints to a token
+    account, so the template commits that account, not the wallet.
   - The burn is the handed amount plus any subsidy fee. The burn less `maxFee`
     must be at least `minAmount`. USDC has the same decimals on both sides, so
     the burn and the floor share units.
@@ -650,6 +670,9 @@ EnsoRouter for exactly those amounts.
     SpokePool, set at construction (`UnsupportedDestination`). Across refunds an
     unfilled deposit through the destination's SpokePool, so a deposit to a
     chain without one could never be refunded. The local chain is not listed.
+    The table maps Enso's chain id to Across's own, which the deposit names: the
+    same for an EVM chain, its own number for one that isn't (Solana's is
+    `34268394551451`).
   - There is no token list. The obligation commits the delivered token, and any
     token is deposited to a listed destination. A token no relayer serves
     expires and refunds the depositor, the owner.
@@ -686,11 +709,12 @@ EnsoRouter for exactly those amounts.
     params are the order from Relay's quote, `abi.encode(RelayOrders.Order)`;
     the guardian checks it against the obligation, recomputes its id, and
     deposits `amount` with `depositErc20(obligation.refund, input, amount, id)`.
-  - `relayChains` maps a chain id to the keccak of its Relay chain slug and its
-    fill contract, the `fillContract` an order's `extraData` names
-    (`abi.encode(address)`). The local chain must be listed, and the depository
-    set, or the method reverts `UnsupportedMethod`. The destination must be
-    listed and must not be the local chain (`UnsupportedDestination`).
+  - `relayChains` maps a chain id to the keccak of its Relay chain slug and of
+    the `extraData` Relay's orders carry there: `abi.encode(fillContract)` on an
+    EVM chain, empty on Solana and Bitcoin. A zero slug means unlisted. The
+    local chain must be listed, and the depository set, or the method reverts
+    `UnsupportedMethod`. The destination must be listed and must not be the
+    local chain (`UnsupportedDestination`).
   - The depositor is `obligation.refund`, held to the owner as for Across
     (`RefundToCaller`, `RefundNotOwner`).
   - The order must have (`InvalidOrder` otherwise):
@@ -699,13 +723,18 @@ EnsoRouter for exactly those amounts.
       handed amount;
     - at least one refund, each either on the local chain to `obligation.refund`
       in the handed token, or on the destination to `obligation.recipient` in
-      the delivered token, through that chain's fill contract. Relay's quotes
-      list both;
+      the delivered token, with that chain's `extraData`. Relay's quotes list
+      both;
     - an output on the destination slug with exactly one payment, to
-      `obligation.recipient` in `obligation.token`, no calls, through the
-      destination's fill contract.
-  - Addresses in an order must be exactly their 20 bytes; a padded word is
-    another order and is refused.
+      `obligation.recipient` in `obligation.token`, no calls, with the
+      destination's `extraData`.
+  - Local addresses in an order must be exactly their 20 bytes, and the
+    destination's recipient and currency exactly the committed bytes; a padded
+    word is another order and is refused. Relay names a Solana account or mint
+    by its 32-byte key, and a Bitcoin address, and BTC itself, by the witness
+    version byte and program, so a template commits those bytes. Relay also
+    accepts legacy Bitcoin addresses (P2PKH, P2SH), whose encoding in an order
+    we haven't reproduced; a template shouldn't commit one.
   - The payment's `minimumAmount` must be at least the obligation's
     (`BelowMinimum`), in the delivered token's units. The output deadline
     follows Across's `fillDeadline` rules (`DeadlineTooLate`,
@@ -745,7 +774,8 @@ EnsoRouter for exactly those amounts.
     charge to the recipient. Across's `outputAmount` stays fixed, so a keeper
     delivering 1:1 against a `CONSUMED` floor sets it a little above the balance
     it signs for.
-  - The witness is the bridge call, with `caller = msg.sender`:
+  - The witness is the bridge call, with `caller = msg.sender`. The recipient
+    and output are the 32-byte words the bridge takes, and `chainId` is Enso's:
     - Across:
       `Deposit(caller, intentHash, refund, recipient, chainId, output, minAmount, outputAmount, fillDeadline)`.
     - CCTP:
@@ -795,16 +825,19 @@ address depends on the factory's. `IntentRouterDeployer` requires the factory to
 be deployed first.
 
 `BridgeConfig` holds the CCTP table (domain and native USDC), the Across chains
-(chain id and SpokePool) and the Relay chains (chain id, slug and fill contract,
-from Relay's chains API and live quotes); neither Across nor Relay needs a token
-list. Each guardian takes every other listed chain as a destination of its
-method; Relay's table includes the local chain, which its orders name too.
-Before deploying, `_checkLocal` checks on-chain:
+(chain id and SpokePool; Across's id for each is its chain id) and the Relay
+chains (chain id, slug and extraData, from Relay's chains API and live quotes),
+which also list Solana and Bitcoin as destinations. Neither Across nor Relay
+needs a token list. Each guardian takes every other listed chain as a
+destination of its method; Relay's table includes the local chain, which its
+orders name too. A new destination means a new guardian. Before deploying,
+`_checkLocal` checks on-chain:
 
 - the messenger's local domain;
 - a non-zero burn limit for USDC;
 - the SpokePool's `chainId`;
-- code at the Relay Depository and the local fill contract.
+- code at the Relay Depository and at the local fill contract its extraData
+  names.
 
 After deploying, the deployer reads every CCTP, Across and Relay destination
 back from the guardian.
@@ -1041,21 +1074,26 @@ Unit tests:
   payments, a payment to the keeper, a padded recipient, another delivered
   token, destination calls, another fill contract; then the floor, both deadline
   checks, an unlisted or local destination, a chain without Relay, and the owner
-  refund checks. Also `uda.t.sol`, a deposit-address template end to end (USDC
-  via CCTP, USDT via Across, both in one execution, and a subsidized 1:1 Across
-  leg whose payer signs for the intent address and the intent's id, run as
-  signed and with a unit of dust landing first). On that template it also covers
-  two rules naming one handoff or comparing one balance change (`MALFORMED`), a
-  handoff minimum of zero, and the refund order against an owner the token
-  blocks (`MockBlockingERC20`, a token with a blocklist as USDC and USDT have).
-  A keeper swap then runs through the guardian to Across: the whole route output
-  is deposited, a route that keeps the output and hands one unit reverts on the
-  swap floor though its declared output meets the guardian's, and the handoff
-  alone is no bound (`CUSTODIAL`). With the handed asset already at the address,
-  an `OUTPUT` handoff takes only the route's output and the rest stays, under
-  either frame; a direct rule for that asset, listed first, hands its own; a
-  `BALANCE` handoff takes the held asset too, under either frame; and an unknown
-  mode is `MALFORMED`.
+  refund checks. Live Solana and Bitcoin quotes recompute to their `orderId`s
+  from the committed key bytes and are deposited; an EVM fill contract in a
+  Solana order, and a committed recipient padded to 32 bytes, are refused. For
+  non-EVM CCTP and Across: a burn to a Solana key with its domain, a deposit
+  naming Across's Solana id, and a recipient longer than 32 bytes
+  (`UnsupportedEncoding`). Also `uda.t.sol`, a deposit-address template end to
+  end (USDC via CCTP, USDT via Across, both in one execution, and a subsidized
+  1:1 Across leg whose payer signs for the intent address and the intent's id,
+  run as signed and with a unit of dust landing first). On that template it also
+  covers two rules naming one handoff or comparing one balance change
+  (`MALFORMED`), a handoff minimum of zero, and the refund order against an
+  owner the token blocks (`MockBlockingERC20`, a token with a blocklist as USDC
+  and USDT have). A keeper swap then runs through the guardian to Across: the
+  whole route output is deposited, a route that keeps the output and hands one
+  unit reverts on the swap floor though its declared output meets the
+  guardian's, and the handoff alone is no bound (`CUSTODIAL`). With the handed
+  asset already at the address, an `OUTPUT` handoff takes only the route's
+  output and the rest stays, under either frame; a direct rule for that asset,
+  listed first, hands its own; a `BALANCE` handoff takes the held asset too,
+  under either frame; and an unknown mode is `MALFORMED`.
 
 Forge runs each top-level test call as its own transaction here, so transient
 storage doesn't persist between calls in a test. The lock test runs its sequence
