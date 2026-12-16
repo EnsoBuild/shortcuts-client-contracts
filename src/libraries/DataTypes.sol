@@ -30,6 +30,7 @@ library ChainId {
     uint256 public constant PLUME = 98_866;
     uint256 public constant KATANA = 747_474;
     uint256 public constant SEPOLIA = 11_155_111;
+    uint256 public constant ATLAS = 33_003;
     // Chains without a numeric id of their own: uint32(bytes4(keccak256(lowercase name))).
     uint256 public constant SOLANA = 1_861_167_595;
     uint256 public constant BITCOIN = 2_112_777_754;

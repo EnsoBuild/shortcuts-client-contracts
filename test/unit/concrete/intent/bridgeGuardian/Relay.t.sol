@@ -41,6 +41,11 @@ contract BridgeGuardian_Relay_Unit_Concrete_Test is Test {
     /// Relay's BTC currency, bc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqmql8k8, decoded the same way: 20 zero bytes.
     bytes internal constant BTC = hex"0000000000000000000000000000000000000000";
     bytes32 internal constant BITCOIN_ORDER_ID = 0x4934180612ee779a6c5bd25dbfdc4f4ccfbbc8d3b9efe9bac884c71fd4e912a6;
+    /// Atlas, by its own id. Live quote: 100 Base USDC to Atlas USDT, whose currency Relay names
+    /// "1" and hashes as 16 bytes; the recipient is a 20-byte address.
+    uint256 internal constant ATLAS = 33_003;
+    bytes internal constant ATLAS_USDT = hex"00000000000000000000000000000001";
+    bytes32 internal constant ATLAS_ORDER_ID = 0xe5f8ebc7baa4018e2283f7517759cbf66a54242e3ab1458b459827906b5d0bf7;
 
     address internal s_intent = makeAddr("Intent");
     address internal s_keeper = makeAddr("Keeper");
@@ -62,11 +67,12 @@ contract BridgeGuardian_Relay_Unit_Concrete_Test is Test {
     }
 
     function _guardian(IRelayDepository depository) internal returns (BridgeGuardian) {
-        BridgeGuardian.RelayChain[] memory chains = new BridgeGuardian.RelayChain[](4);
+        BridgeGuardian.RelayChain[] memory chains = new BridgeGuardian.RelayChain[](5);
         chains[0] = BridgeGuardian.RelayChain({ chainId: BASE, slug: "base", extraData: abi.encode(FILL) });
         chains[1] = BridgeGuardian.RelayChain({ chainId: ARBITRUM, slug: "arbitrum", extraData: abi.encode(FILL) });
         chains[2] = BridgeGuardian.RelayChain({ chainId: SOLANA, slug: "solana", extraData: "" });
         chains[3] = BridgeGuardian.RelayChain({ chainId: BITCOIN, slug: "bitcoin", extraData: "" });
+        chains[4] = BridgeGuardian.RelayChain({ chainId: ATLAS, slug: "atlas", extraData: "" });
         return new BridgeGuardian(
             ITokenMessengerV2(address(0)),
             address(0),
@@ -262,6 +268,40 @@ contract BridgeGuardian_Relay_Unit_Concrete_Test is Test {
             1_797_888_194
         );
         _acceptNonEvm(BITCOIN, order, BITCOIN_ORDER_ID);
+    }
+
+    /// A live Atlas quote: an EVM-style recipient, and USDT as Relay hashes its currency "1".
+    function test_Relay_Atlas_LiveQuote() external {
+        RelayOrders.Order memory order = _nonEvm(
+            "atlas",
+            0xd059804d31e87308f91724024459fbfa43b392eba54178e04427cf23a3df521a,
+            abi.encodePacked(RECIPIENT),
+            ATLAS_USDT,
+            9_781_034_883,
+            9_980_647_840,
+            1_798_054_928
+        );
+        _acceptNonEvm(ATLAS, order, ATLAS_ORDER_ID);
+    }
+
+    /// Atlas USDT committed any other way than Relay's 16 bytes is not the quoted currency.
+    function test_Relay_Atlas_OtherTokenEncoding_Reverts() external {
+        RelayOrders.Order memory order = _nonEvm(
+            "atlas",
+            0xd059804d31e87308f91724024459fbfa43b392eba54178e04427cf23a3df521a,
+            abi.encodePacked(RECIPIENT),
+            ATLAS_USDT,
+            9_781_034_883,
+            9_980_647_840,
+            1_798_054_928
+        );
+        Obligation memory o = _nonEvmObligation(ATLAS, order);
+        o.token = abi.encodePacked(uint256(1));
+        Token memory token = Token({ tokenType: TokenType.ERC20, data: abi.encode(USDC_BASE, AMOUNT) });
+        bytes memory context = _context(order);
+        vm.expectRevert(BridgeGuardian.InvalidOrder.selector);
+        vm.prank(s_intent);
+        s_guardian.accept(keccak256("intent"), OWNER, s_keeper, token, AMOUNT, o, context);
     }
 
     /// A non-EVM destination's extraData is its own: an EVM fill contract there is refused.

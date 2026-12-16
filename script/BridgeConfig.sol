@@ -51,7 +51,7 @@ abstract contract BridgeConfig is IntentDeployment {
     }
 
     /// Relay's Depository and EVM fill contract (erc20Router) at their usual address; Linea has its
-    /// own. An EVM order's extraData is `abi.encode(fill)`; Solana's and Bitcoin's is empty.
+    /// own. An EVM order's extraData is `abi.encode(fill)`; Solana's, Bitcoin's and Atlas's is empty.
     address internal constant RELAY_DEPOSITORY = 0x4cD00E387622C35bDDB9b4c962C136462338BC31;
     address internal constant RELAY_FILL = 0x0729E2a4716d9f7dD17858d5d504426D228697f7;
     address internal constant RELAY_DEPOSITORY_LINEA = 0x59916DA825D2D2eC1BF878D71c88826F6633ecca;
@@ -97,11 +97,11 @@ abstract contract BridgeConfig is IntentDeployment {
         return (address(0), new BridgeGuardian.RelayChain[](0));
     }
 
-    /// Relay chains among Enso's chains, plus Solana and Bitcoin as destinations: Enso chain id,
-    /// Relay's chain slug, and the extraData an order carries there. From Relay's chains API
+    /// Relay chains among Enso's chains, plus Solana, Bitcoin and Atlas as destinations: Enso chain
+    /// id, Relay's chain slug, and the extraData an order carries there. From Relay's chains API
     /// (`protocol.v2.chainId`, the `erc20Router`), and the orders of live quotes.
     function _relayChains() internal pure returns (BridgeGuardian.RelayChain[] memory c) {
-        c = new BridgeGuardian.RelayChain[](27);
+        c = new BridgeGuardian.RelayChain[](28);
         c[0] = _r(ChainId.ETHEREUM, "ethereum");
         c[1] = _r(ChainId.OPTIMISM, "optimism");
         c[2] = _r(ChainId.BINANCE, "bnb");
@@ -131,6 +131,7 @@ abstract contract BridgeConfig is IntentDeployment {
         c[24] = _r(ChainId.KATANA, "katana");
         c[25] = BridgeGuardian.RelayChain({ chainId: ChainId.SOLANA, slug: "solana", extraData: "" });
         c[26] = BridgeGuardian.RelayChain({ chainId: ChainId.BITCOIN, slug: "bitcoin", extraData: "" });
+        c[27] = BridgeGuardian.RelayChain({ chainId: ChainId.ATLAS, slug: "atlas", extraData: "" });
     }
 
     /// This chain's CCTP messenger and USDC (zero when CCTP isn't here), and every other CCTP chain

@@ -84,7 +84,7 @@ contract BridgeGuardian is IIntentGuardian {
     }
 
     /// A Relay chain, by Enso chain id: its Relay chain slug, and the extraData Relay's orders carry
-    /// there: `abi.encode(fillContract)` on an EVM chain, empty on Solana and Bitcoin.
+    /// there: `abi.encode(fillContract)` on an EVM chain, empty on Solana, Bitcoin and Atlas.
     struct RelayChain {
         uint256 chainId;
         string slug;
