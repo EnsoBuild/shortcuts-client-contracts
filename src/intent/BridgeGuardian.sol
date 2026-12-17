@@ -528,11 +528,15 @@ contract BridgeGuardian is IIntentGuardian {
     /// can't deliver to.
     function _word(bytes calldata value) private pure returns (bytes32) {
         if (value.length == 20) {
+            // casting is safe because the value is exactly 20 bytes, widened to 32
+            // forge-lint: disable-next-line(unsafe-typecast)
             return bytes32(uint256(uint160(bytes20(value))));
         }
         if (value.length != 32) {
             revert UnsupportedEncoding();
         }
+        // casting to 'bytes32' is safe because the value is exactly 32 bytes
+        // forge-lint: disable-next-line(unsafe-typecast)
         return bytes32(value);
     }
 }
