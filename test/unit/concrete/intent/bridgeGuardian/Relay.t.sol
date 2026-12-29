@@ -335,12 +335,10 @@ contract BridgeGuardian_Relay_Unit_Concrete_Test is Test {
         s_guardian.accept(keccak256("intent"), OWNER, s_keeper, token, AMOUNT, o, context);
     }
 
-    /// The solver, salt, expected amount and refund minimums and deadlines reach no one's funds: the
-    /// keeper may choose them, and the deposit pays the order they make.
+    /// The salt, expected amount and refund minimums and deadlines are left to the order: the
+    /// deposit pays the order they make.
     function test_Relay_KeeperFields() external {
         RelayOrders.Order memory order = _order();
-        order.solverChainId = "arbitrum";
-        order.solver = s_keeper;
         order.salt = 7;
         order.output.payments[0].expectedAmount = MINIMUM;
         order.inputs[0].refunds[0].minimumAmount = 1;
@@ -362,6 +360,19 @@ contract BridgeGuardian_Relay_Unit_Concrete_Test is Test {
         destination.inputs[0].refunds = new RelayOrders.InputRefund[](1);
         destination.inputs[0].refunds[0] = _refund("arbitrum", RECIPIENT, USDC_ARBITRUM);
         _accept(destination);
+    }
+
+    /// A solver the keeper chose could refund nothing and be credited the deposit.
+    function test_Relay_OtherSolver_Reverts() external {
+        RelayOrders.Order memory order = _order();
+        order.solver = s_keeper;
+        _invalid(order);
+    }
+
+    function test_Relay_SolverOnAnotherChain_Reverts() external {
+        RelayOrders.Order memory order = _order();
+        order.solverChainId = "arbitrum";
+        _invalid(order);
     }
 
     function test_Relay_OtherVersion_Reverts() external {

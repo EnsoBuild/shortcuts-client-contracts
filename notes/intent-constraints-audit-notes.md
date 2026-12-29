@@ -704,11 +704,12 @@ EnsoRouter for exactly those amounts.
 - **Relay.**
   - A Relay deposit commits on-chain only to `(depositor, token, amount, id)`.
     The id is the domainless EIP-712 struct hash of a Relay settlement order
-    (version `"v1"`, `RelayOrders.ORDER_TYPEHASH`), and Relay's Oracle credits a
-    solver from the deposit only for a fill matching that order. The keeper's
-    params are the order from Relay's quote, `abi.encode(RelayOrders.Order)`;
-    the guardian checks it against the obligation, recomputes its id, and
-    deposits `amount` with `depositErc20(obligation.refund, input, amount, id)`.
+    (version `"v1"`, `RelayOrders.ORDER_TYPEHASH`). Relay's Oracle credits the
+    deposit to the solver that signed that order, after a fill matching it or
+    after a refund reaching that refund's `minimumAmount`. The keeper's params
+    are the order from Relay's quote, `abi.encode(RelayOrders.Order)`; the
+    guardian checks it against the obligation, recomputes its id, and deposits
+    `amount` with `depositErc20(obligation.refund, input, amount, id)`.
   - `relayChains` maps a chain id to the keccak of its Relay chain slug and of
     the `extraData` Relay's orders carry there: `abi.encode(fillContract)` on an
     EVM chain, empty on Solana, Bitcoin and Atlas. A zero slug means unlisted.
@@ -719,6 +720,12 @@ EnsoRouter for exactly those amounts.
     (`RefundToCaller`, `RefundNotOwner`).
   - The order must have (`InvalidOrder` otherwise):
     - version `"v1"`, and no fees;
+    - solver `RELAY_SOLVER` (`0xf70d…dbef`, the solver Relay's quotes name) on
+      solver chain `"base"`, both constants. Relay's quotes leave refund
+      minimums at zero, so a solver the keeper chose could pay a refund of
+      nothing and be credited the deposit. Relay rotating or adding a solver
+      makes its handoffs revert until the guardian is redeployed; deposits stay
+      at the intent address;
     - exactly one input, paying the local slug, the handed token and exactly the
       handed amount;
     - at least one refund, each either on the local chain to `obligation.refund`
@@ -742,16 +749,18 @@ EnsoRouter for exactly those amounts.
     follows Across's `fillDeadline` rules (`DeadlineTooLate`,
     `DeadlineTooEarly`). Relay quotes a deadline about a week out, so a Relay
     handoff needs an obligation deadline at least that far.
-  - The keeper chooses only what reaches no one's funds: `solverChainId`,
-    `solver`, `salt`, `expectedAmount`, and the refunds' `minimumAmount` and
-    `deadline`. Relay's quotes leave refund minimums at zero, so a refund's
-    amount rests on Relay's settlement, as a fill's does.
+  - The guardian leaves `salt`, `expectedAmount`, and the refunds'
+    `minimumAmount` and `deadline` to the order. Relay's solver signs the order,
+    so these are Relay's own: the keeper can't change one without changing the
+    id the signature covers.
   - The input must equal the handed amount, so a deposit landing before the
     keeper's transaction voids the quote and the keeper requotes. A Relay
     handoff takes no subsidy, and only ERC-20 inputs.
-  - Trust: delivery and refunds rest on Relay's Oracle and Allocator, as
-    Across's rest on its relayers and dispute window and CCTP's on Circle's
-    attestation.
+  - Trust: delivery rests on Relay's Oracle and Allocator, as Across's rests on
+    its relayers and dispute window and CCTP's on Circle's attestation. The
+    Oracle checks a fill against the output's minimum, but a refund only against
+    the refund's own, which is zero: refunds rest on Relay's solver paying them
+    in full.
   - The order is decoded from the calldata context (`RelayOrders.decode`), not
     from the memory copy of params: the memory decoder of the nested struct is
     too deep for the stack once inlined. `accept` has already decoded the
@@ -1067,36 +1076,36 @@ Unit tests:
   `maxFee` or another recipient (`InvalidSigner`), and the same floor checks.
   `test/utils/Subsidies.sol` signs them. `Relay.t.sol` runs an order from a live
   Relay quote: `RelayOrders.id` equals the quote's `orderId`, the guardian
-  deposits against it with the owner as depositor, and the keeper's own fields
-  (solver, salt, expected amount, refund minimums and deadlines) are accepted.
-  Each other field changed alone is refused: another version, fees, two inputs,
-  the payment's chain, token or amount (a deposit landing first), no refund, a
-  refund to the keeper, crossed between owner and recipient, in another token,
-  on a third chain or through another contract, the output's chain, two
-  payments, a payment to the keeper, a padded recipient, another delivered
-  token, destination calls, another fill contract; then the floor, both deadline
-  checks, an unlisted or local destination, a chain without Relay, and the owner
-  refund checks. Live Solana, Bitcoin and Atlas quotes recompute to their
-  `orderId`s from the committed bytes and are deposited; an EVM fill contract in
-  a Solana order, a committed recipient padded to 32 bytes, and Atlas USDT
-  committed as a 32-byte word, are refused. For non-EVM CCTP and Across: a burn
-  to a Solana key with its domain, a deposit naming Across's Solana id, and a
-  recipient longer than 32 bytes (`UnsupportedEncoding`). Also `uda.t.sol`, a
-  deposit-address template end to end (USDC via CCTP, USDT via Across, both in
-  one execution, and a subsidized 1:1 Across leg whose payer signs for the
-  intent address and the intent's id, run as signed and with a unit of dust
-  landing first). On that template it also covers two rules naming one handoff
-  or comparing one balance change (`MALFORMED`), a handoff minimum of zero, and
-  the refund order against an owner the token blocks (`MockBlockingERC20`, a
-  token with a blocklist as USDC and USDT have). A keeper swap then runs through
-  the guardian to Across: the whole route output is deposited, a route that
-  keeps the output and hands one unit reverts on the swap floor though its
-  declared output meets the guardian's, and the handoff alone is no bound
-  (`CUSTODIAL`). With the handed asset already at the address, an `OUTPUT`
-  handoff takes only the route's output and the rest stays, under either frame;
-  a direct rule for that asset, listed first, hands its own; a `BALANCE` handoff
-  takes the held asset too, under either frame; and an unknown mode is
-  `MALFORMED`.
+  deposits against it with the owner as depositor, and the fields left to the
+  order (salt, expected amount, refund minimums and deadlines) are accepted.
+  Each other field changed alone is refused: another version, another solver or
+  solver chain, fees, two inputs, the payment's chain, token or amount (a
+  deposit landing first), no refund, a refund to the keeper, crossed between
+  owner and recipient, in another token, on a third chain or through another
+  contract, the output's chain, two payments, a payment to the keeper, a padded
+  recipient, another delivered token, destination calls, another fill contract;
+  then the floor, both deadline checks, an unlisted or local destination, a
+  chain without Relay, and the owner refund checks. Live Solana, Bitcoin and
+  Atlas quotes recompute to their `orderId`s from the committed bytes and are
+  deposited; an EVM fill contract in a Solana order, a committed recipient
+  padded to 32 bytes, and Atlas USDT committed as a 32-byte word, are refused.
+  For non-EVM CCTP and Across: a burn to a Solana key with its domain, a deposit
+  naming Across's Solana id, and a recipient longer than 32 bytes
+  (`UnsupportedEncoding`). Also `uda.t.sol`, a deposit-address template end to
+  end (USDC via CCTP, USDT via Across, both in one execution, and a subsidized
+  1:1 Across leg whose payer signs for the intent address and the intent's id,
+  run as signed and with a unit of dust landing first). On that template it also
+  covers two rules naming one handoff or comparing one balance change
+  (`MALFORMED`), a handoff minimum of zero, and the refund order against an
+  owner the token blocks (`MockBlockingERC20`, a token with a blocklist as USDC
+  and USDT have). A keeper swap then runs through the guardian to Across: the
+  whole route output is deposited, a route that keeps the output and hands one
+  unit reverts on the swap floor though its declared output meets the
+  guardian's, and the handoff alone is no bound (`CUSTODIAL`). With the handed
+  asset already at the address, an `OUTPUT` handoff takes only the route's
+  output and the rest stays, under either frame; a direct rule for that asset,
+  listed first, hands its own; a `BALANCE` handoff takes the held asset too,
+  under either frame; and an unknown mode is `MALFORMED`.
 
 Forge runs each top-level test call as its own transaction here, so transient
 storage doesn't persist between calls in a test. The lock test runs its sequence
