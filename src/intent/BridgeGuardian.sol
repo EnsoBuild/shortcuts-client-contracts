@@ -25,6 +25,13 @@ contract BridgeGuardian is IIntentGuardian {
 
     /// The Relay order version this guardian checks; any other is refused.
     bytes32 internal constant RELAY_ORDER_VERSION = keccak256("v1");
+    /// Relay's solver, the one Relay's quotes name. Relay's Oracle credits a deposit to whichever
+    /// solver signed its order, after a fill or a refund, and checks a refund only against the
+    /// order's own minimum, which Relay's quotes leave at zero. A solver the keeper chose could
+    /// refund nothing and take the deposit, so only Relay's own is accepted.
+    address public constant RELAY_SOLVER = 0xf70da97812CB96acDF810712Aa562db8dfA3dbEF;
+    /// The chain Relay's solver is credited on.
+    bytes32 internal constant RELAY_SOLVER_CHAIN = keccak256("base");
 
     /// An Across deposit stays open to fills for at least this long.
     uint256 internal constant MIN_FILL_WINDOW = 30 minutes;
@@ -370,13 +377,16 @@ contract BridgeGuardian is IIntentGuardian {
         );
     }
 
-    /// Relay: a solver delivers the order's output on the destination, and Relay's Oracle credits it
-    /// from this deposit only for a fill matching the order behind the deposit's id. The keeper
-    /// brings the order from Relay's quote; the guardian recomputes its id here and checks every term
-    /// that reaches the user against the obligation, so the keeper chooses only the solver, the salt,
-    /// the expected amount and the refunds' minimums and deadlines. Relay's quotes leave refund
-    /// minimums at zero: a refund's amount is Relay's settlement to keep, as a fill's is.
+    /// Relay: Relay's solver delivers the order's output on the destination, and Relay's Oracle
+    /// credits it from this deposit for a fill matching the order behind the deposit's id, or for a
+    /// refund reaching that refund's minimum. The keeper brings the order from Relay's quote; the
+    /// guardian recomputes its id here and checks every term that reaches the user against the
+    /// obligation, so the keeper chooses only the salt, the expected amount and the refunds' minimums
+    /// and deadlines. Relay's solver signs the order, so those are Relay's in practice. Relay's quotes
+    /// leave refund minimums at zero: a refund's amount rests on Relay's solver, while a fill's is
+    /// checked by the Oracle against the output minimum.
     ///   - version: "v1", the format this guardian hashes;
+    ///   - solver: RELAY_SOLVER, credited on RELAY_SOLVER_CHAIN;
     ///   - inputs: exactly one, paying `amount` of the handed token on this chain;
     ///   - refunds: at least one, each either on this chain in the handed token to the owner, or on
     ///     the destination in the delivered token to the recipient, with that chain's extraData. A
@@ -411,7 +421,9 @@ contract BridgeGuardian is IIntentGuardian {
 
         RelayOrders.Order memory order = RelayOrders.decode(context);
         if (
-            keccak256(bytes(order.version)) != RELAY_ORDER_VERSION || order.inputs.length != 1 || order.fees.length != 0
+            keccak256(bytes(order.version)) != RELAY_ORDER_VERSION || order.solver != RELAY_SOLVER
+                || keccak256(bytes(order.solverChainId)) != RELAY_SOLVER_CHAIN || order.inputs.length != 1
+                || order.fees.length != 0
         ) {
             revert InvalidOrder();
         }
